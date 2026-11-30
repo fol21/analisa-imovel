@@ -1,0 +1,18 @@
+name: Coverage
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test all packages and enforce coverage
+        run: |
+          go test -coverpkg=./... -coverprofile="$RUNNER_TEMP/coverage.out" ./...
+          awk -f scripts/check-coverage.awk "$RUNNER_TEMP/coverage.out"

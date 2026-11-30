@@ -1,4 +1,4 @@
-// Command analisa-aluguel downloads the listings of a QuintoAndar search and writes them to a CSV.
+// Command analisa-aluguel downloads listings and writes a CSV and metrics JSON.
 package main
 
 import (
@@ -7,13 +7,16 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"analisa-aluguel/src/listing"
+	"analisa-aluguel/src/metrics"
 	"analisa-aluguel/src/quintoandar"
 )
 
@@ -24,10 +27,53 @@ func (h *headerFlags) Set(v string) error { *h = append(*h, v); return nil }
 
 type rangeFlag struct{ r *quintoandar.Range }
 
-func (f rangeFlag) String() string { return "" }
+func (f rangeFlag) String() string {
+	if f.r == nil {
+		return ""
+	}
+	format := func(v *float64) string {
+		if v == nil {
+			return ""
+		}
+		return strconv.FormatFloat(*v, 'f', -1, 64)
+	}
+	if f.r.Min == nil && f.r.Max == nil {
+		return ""
+	}
+	if f.r.Min != nil && f.r.Max != nil && *f.r.Min == *f.r.Max {
+		return format(f.r.Min)
+	}
+	return format(f.r.Min) + "-" + format(f.r.Max)
+}
 func (f rangeFlag) Set(v string) (err error) {
 	*f.r, err = quintoandar.ParseRange(v)
 	return err
+}
+
+func recordedFlags(fs *flag.FlagSet) map[string]string {
+	flags := make(map[string]string)
+	fs.VisitAll(func(f *flag.Flag) {
+		value := f.Value.String()
+		switch f.Name {
+		case "cookie", "header":
+			if value != "" {
+				value = "[redacted]"
+			}
+		case "base":
+			u, err := url.Parse(value)
+			if err != nil {
+				value = "[redacted: invalid URL]"
+			} else {
+				u.User = nil
+				u.RawQuery = ""
+				u.ForceQuery = false
+				u.Fragment = ""
+				value = u.String()
+			}
+		}
+		flags[f.Name] = value
+	})
+	return flags
 }
 
 func main() {
@@ -55,6 +101,7 @@ func main() {
 	flag.StringVar(&cfg.UserAgent, "user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "User-Agent header")
 	flag.StringVar(&out, "out", "", "output CSV file (default out/<slug>_<context>_<timestamp>.csv; the folder is created if needed)")
 	flag.Parse()
+	flags := recordedFlags(flag.CommandLine)
 
 	cfg.Headers = headers
 	cfg.Context = strings.ToUpper(cfg.Context)
@@ -102,6 +149,25 @@ func main() {
 		log.Fatal(cerr)
 	}
 	log.Printf("wrote %d listings to %s (API total: %d)", len(cards), out, total)
+	priceField := "salePrice"
+	if cfg.Context == "RENT" {
+		priceField = "totalCost"
+	}
+	limited := cfg.MaxPages > 0 && total > 0 && cfg.MaxPages < 1+(total-1)/cfg.PageSize
+	report := metrics.Calculate(cards, priceField, flags, total, err != nil || limited)
+	metricsPath := out + ".metrics.json"
+	mf, merr := os.Create(metricsPath)
+	if merr != nil {
+		log.Fatal(merr)
+	}
+	if merr = metrics.WriteJSON(mf, report); merr != nil {
+		mf.Close()
+		log.Fatal(merr)
+	}
+	if merr = mf.Close(); merr != nil {
+		log.Fatal(merr)
+	}
+	log.Printf("wrote metrics to %s", metricsPath)
 	if err != nil {
 		if errors.Is(err, quintoandar.ErrPageLimit) {
 			log.Print("the API only serves a limited window of results per search; split the search (-slug, -types) to cover the rest")

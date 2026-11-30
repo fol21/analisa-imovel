@@ -7,10 +7,10 @@ import (
 
 func TestParseRange(t *testing.T) {
 	for in, want := range map[string]string{
-		"150000-960000": `{"min":150000,"max":960000}`,
+		"150000-960000": `{"max":960000,"min":150000}`,
 		"60-":           `{"min":60}`,
 		"-3":            `{"max":3}`,
-		"2":             `{"min":2,"max":2}`,
+		"2":             `{"max":2,"min":2}`,
 		"":              `{}`,
 	} {
 		r, err := ParseRange(in)

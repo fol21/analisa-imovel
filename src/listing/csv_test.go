@@ -45,3 +45,27 @@ func TestScalarArraysAreLossless(t *testing.T) {
 		t.Fatalf("plain array should stay pipe-joined, got %s", got)
 	}
 }
+
+func TestCSVDefaultLinksAndNumericArrays(t *testing.T) {
+	cards := []Card{{ID: "1", Source: map[string]any{
+		"coverImage": "photo.jpg", "imageList": []any{"one.jpg", "two.jpg"},
+		"amenities": []any{true, 2.5}, "nested": map[string]any{"value": 1.0},
+	}}}
+	var buf bytes.Buffer
+	if err := WriteCSV(&buf, cards, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := csv.NewReader(bytes.NewReader(buf.Bytes()[3:])).ReadAll()
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("records = %v, error = %v", recs, err)
+	}
+	got := map[string]string{}
+	for i, name := range recs[0] {
+		got[name] = recs[1][i]
+	}
+	if got["listing_url"] != "" || got["coverImage"] != "photo.jpg" ||
+		got["imageList"] != "one.jpg|two.jpg" || got["amenities"] != "true|2.5" ||
+		got["nested"] != `{"value":1}` {
+		t.Fatalf("unexpected row: %v", got)
+	}
+}
