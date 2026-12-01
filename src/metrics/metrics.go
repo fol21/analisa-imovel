@@ -17,12 +17,13 @@ type Average struct {
 }
 
 type Percentiles struct {
-	Field string   `json:"field"`
-	Count int      `json:"count"`
-	P99   *float64 `json:"p99"`
-	P95   *float64 `json:"p95"`
-	P90   *float64 `json:"p90"`
-	P50   *float64 `json:"p50"`
+	Field   string   `json:"field"`
+	Count   int      `json:"count"`
+	Average *float64 `json:"average"`
+	P99     *float64 `json:"p99"`
+	P95     *float64 `json:"p95"`
+	P90     *float64 `json:"p90"`
+	P50     *float64 `json:"p50"`
 }
 
 type Report struct {
@@ -77,11 +78,20 @@ func Calculate(cards []*unified.Card, context string, flags map[string]string, t
 		}
 	}
 	sort.Float64s(values)
+	var average *float64
+	if len(values) > 0 {
+		sum := 0.0
+		for _, value := range values {
+			sum += value
+		}
+		mean := sum / float64(len(values))
+		average = &mean
+	}
 	return Report{
 		Flags: flags, Collected: len(cards), APITotal: total, Partial: partial,
 		Averages: averages,
 		Prices: Percentiles{
-			Field: priceField, Count: len(values),
+			Field: priceField, Count: len(values), Average: average,
 			P99: percentile(values, 0.99), P95: percentile(values, 0.95),
 			P90: percentile(values, 0.90), P50: percentile(values, 0.50),
 		},

@@ -39,7 +39,7 @@ func TestCalculate(t *testing.T) {
 		t.Fatalf("parkingSpaces: %+v", got)
 	}
 	p := report.Prices
-	if p.Field != "salePrice" || p.Count != 4 {
+	if p.Field != "salePrice" || p.Count != 4 || p.Average == nil || *p.Average != 250 {
 		t.Fatalf("prices: %+v", p)
 	}
 	for name, tc := range map[string]struct {
@@ -76,7 +76,7 @@ func TestEmptyAndSinglePriceJSON(t *testing.T) {
 			if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{"p99", "p95", "p90", "p50"} {
+			for _, name := range []string{"average", "p99", "p95", "p90", "p50"} {
 				if got := decoded.Prices[name]; got != tc.want {
 					t.Errorf("%s = %v, want %v", name, got, tc.want)
 				}

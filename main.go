@@ -1,4 +1,4 @@
-// Command analisa-aluguel downloads listings and writes a CSV and metrics JSON.
+// Command analisa-aluguel downloads listings and writes a CSV, metrics JSON, and HTML report.
 package main
 
 import (
@@ -21,6 +21,7 @@ import (
 	"analisa-aluguel/src/listing"
 	"analisa-aluguel/src/metrics"
 	"analisa-aluguel/src/quintoandar"
+	"analisa-aluguel/src/report"
 	"analisa-aluguel/src/unified"
 )
 
@@ -108,7 +109,7 @@ func main() {
 	flag.StringVar(&cfg.Cookie, "cookie", os.Getenv("QA_COOKIE"), "Cookie header copied from your browser (or QA_COOKIE env var)")
 	flag.Var(&headers, "header", `extra header "Name: value" (repeatable), e.g. x-ab-test`)
 	flag.StringVar(&cfg.UserAgent, "user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "User-Agent header")
-	flag.StringVar(&cfg.Out, "out", "", "output CSV file (default out/<slug>_<context>_<timestamp>.csv; the folder is created if needed)")
+	flag.StringVar(&cfg.Out, "out", "", "base output directory (default out; each run writes to a named subdirectory)")
 	flag.Parse()
 	flags := recordedFlags(flag.CommandLine)
 
@@ -154,14 +155,17 @@ func main() {
 		}
 	}
 
-	if cfg.Out == "" {
-		name := fmt.Sprintf("%s_%s_%s.csv", cfg.Slug, strings.ToLower(cfg.Context), time.Now().Format("20060102-150405"))
-		cfg.Out = filepath.Join("out", name)
+	outputBaseDir := cfg.Out
+	if outputBaseDir == "" {
+		outputBaseDir = "out"
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.Out), 0o755); err != nil {
+	outputName := fmt.Sprintf("%s_%s_%s", cfg.Slug, strings.ToLower(cfg.Context), time.Now().Format("20060102-150405"))
+	outputDir := filepath.Join(outputBaseDir, outputName)
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		log.Fatal(err)
 	}
-	f, ferr := os.Create(cfg.Out)
+	csvPath := filepath.Join(outputDir, outputName+".csv")
+	f, ferr := os.Create(csvPath)
 	if ferr != nil {
 		log.Fatal(ferr)
 	}
@@ -172,15 +176,15 @@ func main() {
 	if cerr := f.Close(); cerr != nil {
 		log.Fatal(cerr)
 	}
-	log.Printf("wrote %d listings to %s (API total: %d)", len(cards), cfg.Out, total)
+	log.Printf("wrote %d listings to %s (API total: %d)", len(cards), csvPath, total)
 	limited := cfg.MaxPages > 0 && total > 0 && cfg.MaxPages < 1+(total-1)/cfg.PageSize
-	report := metrics.Calculate(cards, cfg.Context, flags, total, err != nil || limited)
-	metricsPath := cfg.Out + ".metrics.json"
+	metricData := metrics.Calculate(cards, cfg.Context, flags, total, err != nil || limited)
+	metricsPath := csvPath + ".metrics.json"
 	mf, merr := os.Create(metricsPath)
 	if merr != nil {
 		log.Fatal(merr)
 	}
-	if merr = metrics.WriteJSON(mf, report); merr != nil {
+	if merr = metrics.WriteJSON(mf, metricData); merr != nil {
 		mf.Close()
 		log.Fatal(merr)
 	}
@@ -188,6 +192,19 @@ func main() {
 		log.Fatal(merr)
 	}
 	log.Printf("wrote metrics to %s", metricsPath)
+	reportPath := csvPath + ".metrics.html"
+	rf, rerr := os.Create(reportPath)
+	if rerr != nil {
+		log.Fatal(rerr)
+	}
+	if rerr = report.WriteHTML(rf, metricData); rerr != nil {
+		rf.Close()
+		log.Fatal(rerr)
+	}
+	if rerr = rf.Close(); rerr != nil {
+		log.Fatal(rerr)
+	}
+	log.Printf("wrote HTML report to %s", reportPath)
 	if err != nil {
 		if errors.Is(err, quintoandar.ErrPageLimit) {
 			log.Print("the API only serves a limited window of results per search; split the search (-slug, -types) to cover the rest")

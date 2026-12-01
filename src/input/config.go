@@ -36,7 +36,7 @@ type Config struct {
 	Headers   []string // Extra HTTP headers ("Name: value" format)
 
 	// Output
-	Out string // Output CSV file path
+	Out string // Base output directory
 
 	// Logging
 	Logf func(format string, args ...any)

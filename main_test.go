@@ -72,9 +72,10 @@ func TestCLIMetrics(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			out := filepath.Join(t.TempDir(), "listings.csv")
+			out := t.TempDir()
+			slug := "test-location"
 			args := []string{
-				"-site", "quintoandar", "-base", srv.URL + "?token=base-secret", "-out", out,
+				"-site", "quintoandar", "-base", srv.URL + "?token=base-secret", "-out", out, "-slug", slug,
 				"-context", tc.context, "-page-size", "1", "-workers", "1",
 				"-delay", "0", "-retries", "0", "-area", "50-100",
 				"-cookie", "cookie-secret", "-header", "Authorization: header-secret"}
@@ -99,10 +100,20 @@ func TestCLIMetrics(t *testing.T) {
 				flag.CommandLine = flag.NewFlagSet(oldArgs[0], flag.ContinueOnError)
 				main()
 			}
-			if _, err := os.Stat(out); err != nil {
+			runDirs, err := os.ReadDir(out)
+			if err != nil {
 				t.Fatal(err)
 			}
-			csvData, err := os.ReadFile(out)
+			if len(runDirs) != 1 || !runDirs[0].IsDir() {
+				t.Fatalf("expected one run subdirectory under %s, got %v", out, runDirs)
+			}
+			runName := runDirs[0].Name()
+			prefix := slug + "_" + strings.ToLower(tc.context) + "_"
+			if !strings.HasPrefix(runName, prefix) || len(runName) != len(prefix)+15 {
+				t.Fatalf("unexpected run directory name %q", runName)
+			}
+			csvPath := filepath.Join(out, runName, runName+".csv")
+			csvData, err := os.ReadFile(csvPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -127,7 +138,7 @@ func TestCLIMetrics(t *testing.T) {
 				t.Fatalf("unexpected normalized CSV row: %+v", row)
 			}
 
-			data, err := os.ReadFile(out + ".metrics.json")
+			data, err := os.ReadFile(csvPath + ".metrics.json")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -141,8 +152,9 @@ func TestCLIMetrics(t *testing.T) {
 				Collected int               `json:"collected"`
 				Partial   bool              `json:"partial"`
 				Prices    struct {
-					Field string  `json:"field"`
-					P50   float64 `json:"p50"`
+					Field   string  `json:"field"`
+					Average float64 `json:"average"`
+					P50     float64 `json:"p50"`
 				} `json:"prices"`
 			}
 			if err := json.Unmarshal(data, &report); err != nil {
@@ -152,11 +164,33 @@ func TestCLIMetrics(t *testing.T) {
 			if tc.context == "RENT" {
 				field, percentile = "totalCost", 25
 			}
-			if report.Collected != 1 || report.Partial != tc.partial || report.Prices.Field != field || report.Prices.P50 != percentile ||
+			if report.Collected != 1 || report.Partial != tc.partial || report.Prices.Field != field ||
+				report.Prices.Average != percentile || report.Prices.P50 != percentile ||
 				report.Flags["area"] != "50-100" || report.Flags["site"] != "quintoandar" ||
 				report.Flags["cookie"] != "[redacted]" ||
 				report.Flags["header"] != "[redacted]" || report.Flags["base"] != srv.URL {
 				t.Fatalf("unexpected report: %+v", report)
+			}
+			html, err := os.ReadFile(csvPath + ".metrics.html")
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, priceText, priceLabel := "Não parcial", "R$ 100,00", "Preço de venda"
+			if tc.partial {
+				status = "Parcial"
+			}
+			if tc.context == "RENT" {
+				priceText, priceLabel = "R$ 25,00", "Custo total"
+			}
+			for _, want := range []string{status, priceText, priceLabel, "Média", "50,00 m² a 100,00 m²"} {
+				if !strings.Contains(string(html), want) {
+					t.Errorf("HTML missing %q", want)
+				}
+			}
+			for _, secret := range []string{"base-secret", "cookie-secret", "header-secret"} {
+				if strings.Contains(string(html), secret) {
+					t.Errorf("HTML contains secret %q", secret)
+				}
 			}
 		})
 	}
