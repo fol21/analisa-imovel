@@ -15,9 +15,13 @@ import (
 	"strings"
 	"time"
 
+	"analisa-aluguel/src/adapter"
+	"analisa-aluguel/src/export"
+	"analisa-aluguel/src/input"
 	"analisa-aluguel/src/listing"
 	"analisa-aluguel/src/metrics"
 	"analisa-aluguel/src/quintoandar"
+	"analisa-aluguel/src/unified"
 )
 
 type headerFlags []string
@@ -25,7 +29,7 @@ type headerFlags []string
 func (h *headerFlags) String() string     { return strings.Join(*h, "; ") }
 func (h *headerFlags) Set(v string) error { *h = append(*h, v); return nil }
 
-type rangeFlag struct{ r *quintoandar.Range }
+type rangeFlag struct{ r *input.Range }
 
 func (f rangeFlag) String() string {
 	if f.r == nil {
@@ -46,8 +50,12 @@ func (f rangeFlag) String() string {
 	return format(f.r.Min) + "-" + format(f.r.Max)
 }
 func (f rangeFlag) Set(v string) (err error) {
-	*f.r, err = quintoandar.ParseRange(v)
-	return err
+	parsed, err := quintoandar.ParseRange(v)
+	if err != nil {
+		return err
+	}
+	*f.r = input.Range{Min: parsed.Min, Max: parsed.Max}
+	return nil
 }
 
 func recordedFlags(fs *flag.FlagSet) map[string]string {
@@ -78,8 +86,9 @@ func recordedFlags(fs *flag.FlagSet) map[string]string {
 
 func main() {
 	var headers headerFlags
-	cfg := quintoandar.Config{Logf: log.Printf}
-	var types, out string
+	cfg := input.Config{Site: "quintoandar", Logf: log.Printf}
+	var types string
+	flag.StringVar(&cfg.Site, "site", cfg.Site, "data source (currently: quintoandar)")
 	flag.StringVar(&cfg.BaseURL, "base", "https://apigw.prod.quintoandar.com.br", "API base URL")
 	flag.StringVar(&cfg.Slug, "slug", "botafogo-rio-de-janeiro-rj-brasil", "location slug from the search page URL")
 	flag.StringVar(&cfg.Context, "context", "SALE", "business context: SALE (comprar) or RENT (alugar)")
@@ -99,63 +108,74 @@ func main() {
 	flag.StringVar(&cfg.Cookie, "cookie", os.Getenv("QA_COOKIE"), "Cookie header copied from your browser (or QA_COOKIE env var)")
 	flag.Var(&headers, "header", `extra header "Name: value" (repeatable), e.g. x-ab-test`)
 	flag.StringVar(&cfg.UserAgent, "user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "User-Agent header")
-	flag.StringVar(&out, "out", "", "output CSV file (default out/<slug>_<context>_<timestamp>.csv; the folder is created if needed)")
+	flag.StringVar(&cfg.Out, "out", "", "output CSV file (default out/<slug>_<context>_<timestamp>.csv; the folder is created if needed)")
 	flag.Parse()
 	flags := recordedFlags(flag.CommandLine)
 
 	cfg.Headers = headers
+	cfg.Site = strings.ToLower(strings.TrimSpace(cfg.Site))
 	cfg.Context = strings.ToUpper(cfg.Context)
 	cfg.Types = strings.Split(strings.ToUpper(types), ",")
 	if cfg.PageSize < 1 || cfg.Workers < 1 {
 		log.Fatal("-page-size and -workers must be at least 1")
+	}
+	if cfg.Site != "quintoandar" {
+		log.Fatalf("unsupported site %q (currently only quintoandar is supported)", cfg.Site)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
 	var (
-		cards []listing.Card
-		total int
-		err   error
+		rawCards []listing.Card
+		total    int
+		err      error
 	)
 	var c *quintoandar.Crawler
-	if c, err = quintoandar.NewCrawler(cfg); err == nil {
-		cards, total, err = c.Crawl(ctx)
+	if c, err = quintoandar.NewCrawler(adapter.InputToQuintoAndar(&cfg)); err == nil {
+		rawCards, total, err = c.Crawl(ctx)
 	}
-	if err != nil && len(cards) == 0 {
+	if err != nil && len(rawCards) == 0 {
 		log.Fatal(err)
 	}
 	if err != nil {
 		log.Printf("warning: partial result, writing what was collected: %v", err)
 	}
 
-	if out == "" {
-		name := fmt.Sprintf("%s_%s_%s.csv", cfg.Slug, strings.ToLower(cfg.Context), time.Now().Format("20060102-150405"))
-		out = filepath.Join("out", name)
+	cards := make([]*unified.Card, len(rawCards))
+	listingURL := quintoandar.ListingURL(cfg.Context)
+	for i, card := range rawCards {
+		cards[i] = adapter.QuintoAndarCardToUnified(
+			card.ID, cfg.Site, card.Page, card.Position, card.Source,
+			listingURL, quintoandar.ImageURL,
+		)
+		if card.Origin != "" {
+			cards[i].Extra["quintoandar_origin"] = card.Origin
+		}
 	}
-	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+
+	if cfg.Out == "" {
+		name := fmt.Sprintf("%s_%s_%s.csv", cfg.Slug, strings.ToLower(cfg.Context), time.Now().Format("20060102-150405"))
+		cfg.Out = filepath.Join("out", name)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.Out), 0o755); err != nil {
 		log.Fatal(err)
 	}
-	f, ferr := os.Create(out)
+	f, ferr := os.Create(cfg.Out)
 	if ferr != nil {
 		log.Fatal(ferr)
 	}
-	opt := listing.Options{ListingURL: quintoandar.ListingURL(cfg.Context), ImageURL: quintoandar.ImageURL}
-	if werr := listing.WriteCSV(f, cards, opt); werr != nil {
+	if werr := export.WriteCSV(f, cards); werr != nil {
 		f.Close()
 		log.Fatal(werr)
 	}
 	if cerr := f.Close(); cerr != nil {
 		log.Fatal(cerr)
 	}
-	log.Printf("wrote %d listings to %s (API total: %d)", len(cards), out, total)
-	priceField := "salePrice"
-	if cfg.Context == "RENT" {
-		priceField = "totalCost"
-	}
+	log.Printf("wrote %d listings to %s (API total: %d)", len(cards), cfg.Out, total)
 	limited := cfg.MaxPages > 0 && total > 0 && cfg.MaxPages < 1+(total-1)/cfg.PageSize
-	report := metrics.Calculate(cards, priceField, flags, total, err != nil || limited)
-	metricsPath := out + ".metrics.json"
+	report := metrics.Calculate(cards, cfg.Context, flags, total, err != nil || limited)
+	metricsPath := cfg.Out + ".metrics.json"
 	mf, merr := os.Create(metricsPath)
 	if merr != nil {
 		log.Fatal(merr)

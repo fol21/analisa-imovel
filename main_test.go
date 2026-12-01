@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -28,6 +30,19 @@ func TestCLIHelper(t *testing.T) {
 	t.Fatal("missing --")
 }
 
+func TestCLIRejectsUnknownSite(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestCLIHelper$", "--", "-site", "unknown")
+	cmd.Env = append(os.Environ(), "METRICS_CLI_HELPER=1")
+	output, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), `unsupported site "unknown"`) {
+		t.Fatalf("expected unsupported-site error, got err=%v output=%s", err, output)
+	}
+}
+
 func TestCLIMetrics(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -53,13 +68,13 @@ func TestCLIMetrics(t *testing.T) {
 					http.Error(w, "failed page", http.StatusInternalServerError)
 					return
 				}
-				fmt.Fprint(w, `{"hits":{"total":{"value":2},"hits":[{"_id":"1","_source":{"area":60,"bedrooms":2,"salePrice":100,"totalCost":25}}]}}`)
+				fmt.Fprint(w, `{"hits":{"total":{"value":2},"hits":[{"_id":"1","origin":"TRANSACTIONAL","_source":{"area":60,"bedrooms":2,"salePrice":100,"totalCost":25}}]}}`)
 			}))
 			defer srv.Close()
 
 			out := filepath.Join(t.TempDir(), "listings.csv")
 			args := []string{
-				"-base", srv.URL + "?token=base-secret", "-out", out,
+				"-site", "quintoandar", "-base", srv.URL + "?token=base-secret", "-out", out,
 				"-context", tc.context, "-page-size", "1", "-workers", "1",
 				"-delay", "0", "-retries", "0", "-area", "50-100",
 				"-cookie", "cookie-secret", "-header", "Authorization: header-secret"}
@@ -87,6 +102,31 @@ func TestCLIMetrics(t *testing.T) {
 			if _, err := os.Stat(out); err != nil {
 				t.Fatal(err)
 			}
+			csvData, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.HasPrefix(csvData, []byte{0xEF, 0xBB, 0xBF}) {
+				t.Fatal("CSV is missing its UTF-8 BOM")
+			}
+			records, err := csv.NewReader(bytes.NewReader(csvData[3:])).ReadAll()
+			if err != nil || len(records) != 2 {
+				t.Fatalf("CSV records = %v, error = %v", records, err)
+			}
+			row := make(map[string]string, len(records[0]))
+			for i, header := range records[0] {
+				row[header] = records[1][i]
+			}
+			priceHeader, price := "Preço de Venda (R$)", "100"
+			if tc.context == "RENT" {
+				priceHeader, price = "Custo Total (R$)", "25"
+			}
+			if row["ID"] != "1" || row["Área (m²)"] != "60" || row["Quartos"] != "2" ||
+				row["Origem"] != "quintoandar" || row["Origem no QuintoAndar"] != "TRANSACTIONAL" ||
+				row[priceHeader] != price {
+				t.Fatalf("unexpected normalized CSV row: %+v", row)
+			}
+
 			data, err := os.ReadFile(out + ".metrics.json")
 			if err != nil {
 				t.Fatal(err)
@@ -108,12 +148,13 @@ func TestCLIMetrics(t *testing.T) {
 			if err := json.Unmarshal(data, &report); err != nil {
 				t.Fatal(err)
 			}
-			field, price := "salePrice", 100.0
+			field, percentile := "salePrice", 100.0
 			if tc.context == "RENT" {
-				field, price = "totalCost", 25
+				field, percentile = "totalCost", 25
 			}
-			if report.Collected != 1 || report.Partial != tc.partial || report.Prices.Field != field || report.Prices.P50 != price ||
-				report.Flags["area"] != "50-100" || report.Flags["cookie"] != "[redacted]" ||
+			if report.Collected != 1 || report.Partial != tc.partial || report.Prices.Field != field || report.Prices.P50 != percentile ||
+				report.Flags["area"] != "50-100" || report.Flags["site"] != "quintoandar" ||
+				report.Flags["cookie"] != "[redacted]" ||
 				report.Flags["header"] != "[redacted]" || report.Flags["base"] != srv.URL {
 				t.Fatalf("unexpected report: %+v", report)
 			}

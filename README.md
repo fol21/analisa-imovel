@@ -14,8 +14,12 @@ Extracts every metadata field of the real-estate listings (apartments, houses) o
 
 ```
 main.go                  CLI entry point (flags, wiring)
-src/listing/             generic Card model and CSV writer (no site knowledge)
-src/metrics/             listing metrics and JSON writer
+src/input/                unified CLI input configuration
+src/unified/              normalized listing model shared by outputs
+src/adapter/              QuintoAndar-to-unified conversion
+src/export/               unified CSV writer with Portuguese headers
+src/listing/               raw crawler result model and legacy CSV writer
+src/metrics/               metrics over unified listings and JSON writer
 src/quintoandar/         API client and parallel crawler
 sample/                  HAR captures used only to reverse engineer the API (sensitive)
 out/                     generated CSVs and metrics (git-ignored)
@@ -39,6 +43,7 @@ Flags:
 
 | Flag | Default | Description |
 |---|---|---|
+| `-site` | `quintoandar` | Data source (currently only `quintoandar` is supported) |
 | `-slug` | `botafogo-rio-de-janeiro-rj-brasil` | Location slug from the search page URL |
 | `-context` | `SALE` | `SALE` (comprar) or `RENT` (alugar) |
 | `-types` | `APARTMENT` | Comma-separated house types |
@@ -62,7 +67,9 @@ Exit status is 1 when the result is partial (for example the API cap of about 10
 
 The companion file is named `<CSV path>.metrics.json`. It contains the parsed CLI flag values (including defaults; `-out` is empty when its filename is generated), the collected count, API total, `partial` status, averages, and price percentiles. Cookie and extra-header values are redacted; URL user info, query and fragment are removed from `-base`.
 
-The averages cover `area`, `bedrooms`, `bathrooms`, `suites`, and `parkingSpaces`. Price percentiles (p99, p95, p90, p50) use `salePrice` for SALE and `totalCost` for RENT, with linear interpolation at index `p * (n - 1)` in ascending order. Each metric includes its numeric sample count; missing, null, and nonnumeric values are excluded, while zero is included. A metric without samples is `null`.
+Metrics are calculated from the normalized listing model. The averages cover `area`, `bedrooms`, `bathrooms`, `suites`, and `parkingSpaces`. Price percentiles (p99, p95, p90, p50) use `salePrice` for SALE and `totalCost` for RENT, with linear interpolation at index `p * (n - 1)` in ascending order. Each metric includes its numeric sample count; missing and non-finite values are excluded, while zero is included. A metric without samples is `null`.
+
+The CSV uses a normalized set of property fields and friendly Portuguese headers (for example, `Área (m²)`, `Quartos` and `Preço de Venda (R$)`). Source-specific fields not represented by the unified model are retained as additional columns.
 
 Metrics are also written for partial results and marked `partial: true` when a crawl fails after collecting listings or `-max-pages` limits the search. An API total can drift, so a mismatch alone is not treated as a failed crawl. A crawl that fails before collecting any listings produces no output.
 

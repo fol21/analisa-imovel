@@ -6,17 +6,20 @@ import (
 	"math"
 	"testing"
 
-	"analisa-aluguel/src/listing"
+	"analisa-aluguel/src/unified"
 )
 
 func TestCalculate(t *testing.T) {
-	cards := []listing.Card{
-		{Source: map[string]any{"area": 40.0, "bedrooms": 0.0, "salePrice": 100.0}},
-		{Source: map[string]any{"area": 80.0, "bedrooms": 2.0, "salePrice": 200.0}},
-		{Source: map[string]any{"area": nil, "bedrooms": "3", "salePrice": 300.0}},
-		{Source: map[string]any{"area": math.Inf(1), "salePrice": 400.0}},
+	cards := []*unified.Card{
+		{Area: float64Ptr(40), Bedrooms: float64Ptr(0), Bathrooms: float64Ptr(1),
+			Suites: float64Ptr(0), ParkingSpaces: float64Ptr(1), SalePrice: float64Ptr(100)},
+		{Area: float64Ptr(80), Bedrooms: float64Ptr(2), Bathrooms: float64Ptr(3),
+			ParkingSpaces: float64Ptr(2), SalePrice: float64Ptr(200)},
+		{Area: float64Ptr(math.NaN()), Bedrooms: float64Ptr(math.NaN()),
+			Suites: float64Ptr(math.NaN()), SalePrice: float64Ptr(300)},
+		{Area: float64Ptr(math.Inf(1)), SalePrice: float64Ptr(400)},
 	}
-	report := Calculate(cards, "salePrice", map[string]string{"slug": "example"}, 7, true)
+	report := Calculate(cards, "SALE", map[string]string{"slug": "example"}, 7, true)
 	if report.Collected != 4 || report.APITotal != 7 || !report.Partial {
 		t.Fatalf("unexpected metadata: %+v", report)
 	}
@@ -26,8 +29,14 @@ func TestCalculate(t *testing.T) {
 	if got := report.Averages["bedrooms"]; got.Count != 2 || got.Value == nil || *got.Value != 1 {
 		t.Fatalf("bedrooms: %+v", got)
 	}
-	if got := report.Averages["suites"]; got.Count != 0 || got.Value != nil {
+	if got := report.Averages["bathrooms"]; got.Count != 2 || got.Value == nil || *got.Value != 2 {
+		t.Fatalf("bathrooms: %+v", got)
+	}
+	if got := report.Averages["suites"]; got.Count != 1 || got.Value == nil || *got.Value != 0 {
 		t.Fatalf("suites: %+v", got)
+	}
+	if got := report.Averages["parkingSpaces"]; got.Count != 2 || got.Value == nil || *got.Value != 1.5 {
+		t.Fatalf("parkingSpaces: %+v", got)
 	}
 	p := report.Prices
 	if p.Field != "salePrice" || p.Count != 4 {
@@ -49,14 +58,14 @@ func TestCalculate(t *testing.T) {
 func TestEmptyAndSinglePriceJSON(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		cards []listing.Card
+		cards []*unified.Card
 		want  any
 	}{
 		{"empty", nil, nil},
-		{"single", []listing.Card{{Source: map[string]any{"totalCost": 42.0}}}, 42.0},
+		{"single", []*unified.Card{{SalePrice: float64Ptr(100), TotalCost: float64Ptr(42)}}, 42.0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			report := Calculate(tc.cards, "totalCost", nil, 0, false)
+			report := Calculate(tc.cards, "RENT", nil, 0, false)
 			var buf bytes.Buffer
 			if err := WriteJSON(&buf, report); err != nil {
 				t.Fatal(err)
@@ -74,4 +83,8 @@ func TestEmptyAndSinglePriceJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+func float64Ptr(value float64) *float64 {
+	return &value
 }

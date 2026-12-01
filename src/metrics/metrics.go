@@ -6,8 +6,9 @@ import (
 	"io"
 	"math"
 	"sort"
+	"strings"
 
-	"analisa-aluguel/src/listing"
+	"analisa-aluguel/src/unified"
 )
 
 type Average struct {
@@ -33,15 +34,24 @@ type Report struct {
 	Prices    Percentiles        `json:"prices"`
 }
 
-// Calculate uses only finite numeric values; missing and nonnumeric values are excluded.
-func Calculate(cards []listing.Card, priceField string, flags map[string]string, total int, partial bool) Report {
-	fields := []string{"area", "bedrooms", "bathrooms", "suites", "parkingSpaces"}
+// Calculate uses only finite values from the unified listing model.
+func Calculate(cards []*unified.Card, context string, flags map[string]string, total int, partial bool) Report {
+	fields := []struct {
+		name  string
+		value func(*unified.Card) *float64
+	}{
+		{name: "area", value: func(card *unified.Card) *float64 { return card.Area }},
+		{name: "bedrooms", value: func(card *unified.Card) *float64 { return card.Bedrooms }},
+		{name: "bathrooms", value: func(card *unified.Card) *float64 { return card.Bathrooms }},
+		{name: "suites", value: func(card *unified.Card) *float64 { return card.Suites }},
+		{name: "parkingSpaces", value: func(card *unified.Card) *float64 { return card.ParkingSpaces }},
+	}
 	averages := make(map[string]Average, len(fields))
 	for _, field := range fields {
 		var sum float64
 		count := 0
 		for _, card := range cards {
-			if value, ok := number(card.Source[field]); ok {
+			if value, ok := number(field.value(card)); ok {
 				sum += value
 				count++
 			}
@@ -51,12 +61,18 @@ func Calculate(cards []listing.Card, priceField string, flags map[string]string,
 			value := sum / float64(count)
 			avg.Value = &value
 		}
-		averages[field] = avg
+		averages[field.name] = avg
 	}
 
+	priceField := "salePrice"
+	priceValue := func(card *unified.Card) *float64 { return card.SalePrice }
+	if strings.EqualFold(context, "RENT") {
+		priceField = "totalCost"
+		priceValue = func(card *unified.Card) *float64 { return card.TotalCost }
+	}
 	var values []float64
 	for _, card := range cards {
-		if value, ok := number(card.Source[priceField]); ok {
+		if value, ok := number(priceValue(card)); ok {
 			values = append(values, value)
 		}
 	}
@@ -72,9 +88,11 @@ func Calculate(cards []listing.Card, priceField string, flags map[string]string,
 	}
 }
 
-func number(value any) (float64, bool) {
-	n, ok := value.(float64)
-	return n, ok && !math.IsNaN(n) && !math.IsInf(n, 0)
+func number(value *float64) (float64, bool) {
+	if value == nil {
+		return 0, false
+	}
+	return *value, !math.IsNaN(*value) && !math.IsInf(*value, 0)
 }
 
 // percentile uses linear interpolation between the closest ranks.

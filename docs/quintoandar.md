@@ -97,7 +97,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant M as main (flags, CSV writer)
+    participant M as main (unified config, normalization, outputs)
     participant P as Job queue (offsets)
     participant Wk as Workers x N (sync.WaitGroup)
     participant R as Rate limiter (time.Ticker)
@@ -126,7 +126,8 @@ sequenceDiagram
     end
     Wk-->>M: WaitGroup done
     M->>S: read all, sort by (page, position)
-    M->>M: flatten _source, write CSV (UTF-8 BOM)
+    M->>M: normalize _source into unified.Card
+    M->>M: write Portuguese-header CSV and unified metrics
 ```
 
 ## 6. End of the list and the pagination cap
@@ -146,7 +147,8 @@ Consequences:
 ## 7. CSV output
 
 - UTF-8 with BOM (opens correctly in Excel), written with `encoding/csv`.
-- One row per listing, ~49 columns: a preferred column order first, then every other `_source` key alphabetically, then `listing_url`, `page`, `position`.
+- One row per listing, using the shared normalized property fields in a fixed order, followed by any unrecognized source fields alphabetically.
+- Headers use friendly Portuguese names, such as `Área (m²)`, `Quartos` and `Preço de Venda (R$)`.
 - Arrays are joined with `|` only when every item is a plain string without `|`, a number or a bool. Otherwise the exact JSON array is written, so nothing is lost.
 - Image names become full URLs: `https://www.quintoandar.com.br/img/crop/landscape/540x360/<name>`.
 - `listing_url` is `https://www.quintoandar.com.br/imovel/<id>/comprar` (SALE) or `/alugar` (RENT).
