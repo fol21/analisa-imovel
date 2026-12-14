@@ -5,6 +5,7 @@ import (
 	"analisa-aluguel/src/input"
 	"analisa-aluguel/src/quintoandar"
 	"analisa-aluguel/src/unified"
+	"analisa-aluguel/src/zapimoveis"
 )
 
 // InputToQuintoAndar converts a unified input configuration to QuintoAndar's configuration.
@@ -109,6 +110,32 @@ func QuintoAndarCardToUnified(
 		}
 	}
 	return card
+}
+
+// InputToZapimoveis converts a unified input configuration to Zapimoveis's configuration.
+func InputToZapimoveis(cfg *input.Config) zapimoveis.Config {
+	return zapimoveis.Config{
+		BaseURL:       cfg.BaseURL,
+		Slug:          cfg.Slug,
+		Context:       cfg.Context,
+		Types:         cfg.Types,
+		Price:         zapimoveis.Range{Min: cfg.Price.Min, Max: cfg.Price.Max},
+		CostType:      cfg.CostType,
+		Area:          zapimoveis.Range{Min: cfg.Area.Min, Max: cfg.Area.Max},
+		Bedrooms:      zapimoveis.Range{Min: cfg.Bedrooms.Min, Max: cfg.Bedrooms.Max},
+		Bathrooms:     zapimoveis.Range{Min: cfg.Bathrooms.Min, Max: cfg.Bathrooms.Max},
+		ParkingSpaces: zapimoveis.Range{Min: cfg.ParkingSpaces.Min, Max: cfg.ParkingSpaces.Max},
+		Suites:        zapimoveis.Range{Min: cfg.Suites.Min, Max: cfg.Suites.Max},
+		PageSize:      cfg.PageSize,
+		Workers:       cfg.Workers,
+		Delay:         cfg.Delay,
+		Retries:       cfg.Retries,
+		MaxPages:      cfg.MaxPages,
+		Cookie:        cfg.Cookie,
+		Headers:       cfg.Headers,
+		UserAgent:     cfg.UserAgent,
+		Logf:          cfg.Logf,
+	}
 }
 
 var sourceFields = map[string]bool{
