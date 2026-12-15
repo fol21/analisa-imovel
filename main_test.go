@@ -8,16 +8,40 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
+
+type testAPITransport struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (t testAPITransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	switch req.URL.Hostname() {
+	case "apigw.prod.quintoandar.com.br", "glue-api.zapimoveis.com.br":
+		req = req.Clone(req.Context())
+		req.URL.Scheme = t.target.Scheme
+		req.URL.Host = t.target.Host
+	}
+	return t.base.RoundTrip(req)
+}
 
 func TestCLIHelper(t *testing.T) {
 	if os.Getenv("METRICS_CLI_HELPER") != "1" {
 		return
+	}
+	if target := os.Getenv("METRICS_TEST_API_URL"); target != "" {
+		u, err := url.Parse(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		http.DefaultTransport = testAPITransport{target: u, base: http.DefaultTransport}
 	}
 	for i, arg := range os.Args {
 		if arg == "--" {
@@ -30,6 +54,149 @@ func TestCLIHelper(t *testing.T) {
 	t.Fatal("missing --")
 }
 
+func TestCLISitesRunInSequence(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		siteFlag    string
+		failQA      string
+		failZap     bool
+		wantOrder   []string
+		wantOrigins []string
+		wantError   bool
+	}{
+		{"default-success", "", "", false, []string{"qa:0", "zap:location", "zap:listings"}, []string{"quintoandar", "zapimoveis"}, false},
+		{"default-first-fails", "", "first", false, []string{"qa:0", "zap:location", "zap:listings"}, []string{"zapimoveis"}, true},
+		{"default-first-partial", "", "partial", false, []string{"qa:0", "qa:1", "zap:location", "zap:listings"}, []string{"quintoandar", "zapimoveis"}, true},
+		{"reverse-first-fails", "zapimoveis,quintoandar", "", true, []string{"zap:location", "qa:0"}, []string{"quintoandar"}, true},
+		{"both-fail", "", "first", true, []string{"qa:0", "zap:location"}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var order []string
+			record := func(s string) {
+				mu.Lock()
+				defer mu.Unlock()
+				order = append(order, s)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/house-listing-search/v3/search/list":
+					var request struct {
+						Pagination struct{ Offset int } `json:"pagination"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					record(fmt.Sprintf("qa:%d", request.Pagination.Offset))
+					if tc.failQA == "first" {
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					if tc.failQA == "partial" && request.Pagination.Offset > 0 {
+						http.Error(w, "Pagination exceeds", http.StatusBadRequest)
+						return
+					}
+					total := 1
+					if tc.failQA == "partial" {
+						total = 2
+					}
+					fmt.Fprintf(w, `{"hits":{"total":{"value":%d},"hits":[{"_id":"qa1","_source":{"salePrice":100}}]}}`, total)
+				case "/v4/locations":
+					record("zap:location")
+					if tc.failZap {
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					fmt.Fprint(w, `{"result":[{"category":"neighborhood","address":{"city":"Rio de Janeiro","zone":"Zona Sul","state":"Rio de Janeiro","neighborhood":"Botafogo","locationId":"rio","point":{"lat":-22.9,"lon":-43.1}},"url":"/venda/apartamentos/rj+rio-de-janeiro+zona-sul+botafogo/"}]}`)
+				case "/v4/listings":
+					record("zap:listings")
+					fmt.Fprint(w, `{"search":{"totalCount":1,"result":{"listings":[{"listing":{"id":"zap1","pricingInfos":[{"price":200,"businessType":"SALE"}]}}]}}}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := t.TempDir()
+			args := []string{"-test.run=^TestCLIHelper$", "--", "-out", out, "-page-size", "1", "-workers", "1", "-delay", "0", "-retries", "0"}
+			if tc.siteFlag != "" {
+				args = append(args, "-site", tc.siteFlag)
+			}
+			cmd := exec.Command(exe, args...)
+			cmd.Env = append(os.Environ(), "METRICS_CLI_HELPER=1", "METRICS_TEST_API_URL="+srv.URL)
+			output, err := cmd.CombinedOutput()
+			if (err != nil) != tc.wantError {
+				t.Fatalf("exit error=%v, output=%s", err, output)
+			}
+			mu.Lock()
+			gotOrder := append([]string(nil), order...)
+			mu.Unlock()
+			if strings.Join(gotOrder, ",") != strings.Join(tc.wantOrder, ",") {
+				t.Fatalf("request order=%v, want %v; output=%s", gotOrder, tc.wantOrder, output)
+			}
+			dirs, err := os.ReadDir(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tc.wantOrigins) == 0 {
+				if len(dirs) != 0 {
+					t.Fatalf("unexpected output after all sites failed: %v", dirs)
+				}
+				return
+			}
+			if len(dirs) != 1 {
+				t.Fatalf("expected one output directory, got %v", dirs)
+			}
+			name := dirs[0].Name()
+			csvPath := filepath.Join(out, name, name+".csv")
+			data, err := os.ReadFile(csvPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}))).ReadAll()
+			if err != nil || len(rows) != len(tc.wantOrigins)+1 {
+				t.Fatalf("CSV rows=%d, error=%v", len(rows), err)
+			}
+			originIndex := -1
+			for i, header := range rows[0] {
+				if header == "Origem" {
+					originIndex = i
+				}
+			}
+			if originIndex < 0 {
+				t.Fatal("CSV missing origin column")
+			}
+			for i, want := range tc.wantOrigins {
+				if got := rows[i+1][originIndex]; got != want {
+					t.Errorf("row %d origin=%q, want %q", i+1, got, want)
+				}
+			}
+			metricsData, err := os.ReadFile(csvPath + ".metrics.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report struct {
+				Partial bool              `json:"partial"`
+				Flags   map[string]string `json:"flags"`
+			}
+			if err := json.Unmarshal(metricsData, &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.Partial != tc.wantError {
+				t.Errorf("partial=%t, want %t", report.Partial, tc.wantError)
+			}
+			if tc.siteFlag == "" && report.Flags["site"] != "quintoandar,zapimoveis" {
+				t.Errorf("default site flag=%q", report.Flags["site"])
+			}
+		})
+	}
+}
+
 func TestCLIRejectsUnknownSite(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -40,6 +207,23 @@ func TestCLIRejectsUnknownSite(t *testing.T) {
 	output, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(output), `unsupported site "unknown"`) {
 		t.Fatalf("expected unsupported-site error, got err=%v output=%s", err, output)
+	}
+}
+
+func TestSiteBaseURL(t *testing.T) {
+	for _, tc := range []struct {
+		site, override, want string
+		primary              bool
+	}{
+		{"quintoandar", "", "https://apigw.prod.quintoandar.com.br", true},
+		{"zapimoveis", "", "", true},
+		{"zapimoveis", "https://example.com", "https://example.com", true},
+		{"zapimoveis", "https://example.com", "", false},
+		{"quintoandar", "https://example.com", "https://apigw.prod.quintoandar.com.br", false},
+	} {
+		if got := siteBaseURL(tc.site, tc.override, tc.primary); got != tc.want {
+			t.Errorf("siteBaseURL(%q, %q, %t) = %q, want %q", tc.site, tc.override, tc.primary, got, tc.want)
+		}
 	}
 }
 
@@ -193,5 +377,31 @@ func TestCLIMetrics(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestParserFiles(t *testing.T) {
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "zapimoveis")
+	empty := filepath.Join(dir, "quintoandar")
+	for _, d := range []string{folder, empty} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{"b.html", "a.HTML", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(folder, n), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := parserFiles("x\\Zapimoveis.html," + folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(files["zapimoveis"]); got != 3 {
+		t.Fatalf("zapimoveis files = %v", files["zapimoveis"])
+	}
+	if _, err := parserFiles(empty); err == nil {
+		t.Fatal("expected error for empty folder")
 	}
 }

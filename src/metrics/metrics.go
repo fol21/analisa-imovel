@@ -27,12 +27,14 @@ type Percentiles struct {
 }
 
 type Report struct {
-	Flags     map[string]string  `json:"flags"`
-	Collected int                `json:"collected"`
-	APITotal  int                `json:"api_total"`
-	Partial   bool               `json:"partial"`
-	Averages  map[string]Average `json:"averages"`
-	Prices    Percentiles        `json:"prices"`
+	Site      string                 `json:"site,omitempty"`  // Data source identifier (e.g., "quintoandar", "zapimoveis")
+	Flags     map[string]string      `json:"flags"`
+	Collected int                    `json:"collected"`
+	APITotal  int                    `json:"api_total"`
+	Partial   bool                   `json:"partial"`
+	Averages  map[string]Average     `json:"averages"`
+	Prices    Percentiles            `json:"prices"`
+	PerSite   map[string]Report      `json:"per_site,omitempty"` // Aggregated per-site metrics (top-level only)
 }
 
 // Calculate uses only finite values from the unified listing model.
@@ -96,6 +98,32 @@ func Calculate(cards []*unified.Card, context string, flags map[string]string, t
 			P90: percentile(values, 0.90), P50: percentile(values, 0.50),
 		},
 	}
+}
+
+// CalculateBySite groups cards by site and calculates metrics for each, then merges into consolidated report.
+func CalculateBySite(cards []*unified.Card, context string, flags map[string]string, total int, partial bool) Report {
+	// Group cards by origin site
+	cardsBySite := make(map[string][]*unified.Card)
+	for _, card := range cards {
+		site := card.Origin
+		if site == "" {
+			site = "unknown"
+		}
+		cardsBySite[site] = append(cardsBySite[site], card)
+	}
+
+	// Calculate per-site metrics
+	perSite := make(map[string]Report)
+	for site, sitecards := range cardsBySite {
+		siteReport := Calculate(sitecards, context, flags, 0, partial)
+		siteReport.Site = site
+		perSite[site] = siteReport
+	}
+
+	// Calculate consolidated metrics across all cards
+	consolidated := Calculate(cards, context, flags, total, partial)
+	consolidated.PerSite = perSite
+	return consolidated
 }
 
 func number(value *float64) (float64, bool) {

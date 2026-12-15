@@ -23,6 +23,7 @@ import (
 	"analisa-aluguel/src/quintoandar"
 	"analisa-aluguel/src/report"
 	"analisa-aluguel/src/unified"
+	"analisa-aluguel/src/zapimoveis"
 )
 
 type headerFlags []string
@@ -85,12 +86,22 @@ func recordedFlags(fs *flag.FlagSet) map[string]string {
 	return flags
 }
 
+func siteBaseURL(site, override string, primary bool) string {
+	if primary && override != "" {
+		return override
+	}
+	if site == "quintoandar" {
+		return "https://apigw.prod.quintoandar.com.br"
+	}
+	return ""
+}
+
 func main() {
 	var headers headerFlags
-	cfg := input.Config{Site: "quintoandar", Logf: log.Printf}
-	var types string
-	flag.StringVar(&cfg.Site, "site", cfg.Site, "data source (currently: quintoandar)")
-	flag.StringVar(&cfg.BaseURL, "base", "https://apigw.prod.quintoandar.com.br", "API base URL")
+	cfg := input.Config{Site: "quintoandar,zapimoveis", Logf: log.Printf}
+	var types, parsers string
+	flag.StringVar(&cfg.Site, "site", cfg.Site, `data source: "quintoandar", "zapimoveis", or comma-separated list (default: all sites)`)
+	flag.StringVar(&cfg.BaseURL, "base", "", "API base URL override for the first selected site")
 	flag.StringVar(&cfg.Slug, "slug", "botafogo-rio-de-janeiro-rj-brasil", "location slug from the search page URL")
 	flag.StringVar(&cfg.Context, "context", "SALE", "business context: SALE (comprar) or RENT (alugar)")
 	flag.StringVar(&types, "types", "APARTMENT", "comma-separated house types (APARTMENT,HOUSE,STUDIO_OR_KITCHENETTE,HOUSE_IN_CONDOMINIUM)")
@@ -109,6 +120,7 @@ func main() {
 	flag.StringVar(&cfg.Cookie, "cookie", os.Getenv("QA_COOKIE"), "Cookie header copied from your browser (or QA_COOKIE env var)")
 	flag.Var(&headers, "header", `extra header "Name: value" (repeatable), e.g. x-ab-test`)
 	flag.StringVar(&cfg.UserAgent, "user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "User-Agent header")
+	flag.StringVar(&parsers, "parsers", "", "comma-separated HTML files named after a site (e.g. zapimoveis.html); parsed instead of crawling, ignoring filter flags")
 	flag.StringVar(&cfg.Out, "out", "", "base output directory (default out; each run writes to a named subdirectory)")
 	flag.Parse()
 	flags := recordedFlags(flag.CommandLine)
@@ -120,39 +132,146 @@ func main() {
 	if cfg.PageSize < 1 || cfg.Workers < 1 {
 		log.Fatal("-page-size and -workers must be at least 1")
 	}
-	if cfg.Site != "quintoandar" {
-		log.Fatalf("unsupported site %q (currently only quintoandar is supported)", cfg.Site)
+
+	// Determine which sites to crawl
+	var sitesToCrawl []string
+	if cfg.Site == "" || cfg.Site == "all" {
+		sitesToCrawl = []string{"quintoandar", "zapimoveis"}
+	} else {
+		sitesToCrawl = strings.Split(cfg.Site, ",")
+		for i, s := range sitesToCrawl {
+			sitesToCrawl[i] = strings.TrimSpace(s)
+		}
 	}
+
+	// Validate sites
+	validSites := map[string]bool{"quintoandar": true, "zapimoveis": true}
+	for _, site := range sitesToCrawl {
+		if !validSites[site] {
+			log.Fatalf("unsupported site %q (available: quintoandar, zapimoveis)", site)
+		}
+	}
+	log.Printf("sites to crawl: %v", sitesToCrawl)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	var (
-		rawCards []listing.Card
-		total    int
-		err      error
-	)
-	var c *quintoandar.Crawler
-	if c, err = quintoandar.NewCrawler(adapter.InputToQuintoAndar(&cfg)); err == nil {
-		rawCards, total, err = c.Crawl(ctx)
+	// Crawl all specified sites
+	files, perr := parserFiles(parsers)
+	if perr != nil {
+		log.Fatal(perr)
 	}
-	if err != nil && len(rawCards) == 0 {
-		log.Fatal(err)
-	}
-	if err != nil {
-		log.Printf("warning: partial result, writing what was collected: %v", err)
+	var allCards []*unified.Card
+	var totalAPICount int
+	var crawlError error
+	var anyLimited bool
+
+	for siteIndex, site := range sitesToCrawl {
+		if paths, ok := files[site]; ok {
+			if parse, ok := htmlParsers[site]; ok {
+				log.Printf("parsing %s from %d file(s)...", site, len(paths))
+				parsed, perr := parseSiteFiles(parse, paths)
+				if perr != nil {
+					log.Printf("%s: fatal error: %v", site, perr)
+					if crawlError == nil {
+						crawlError = perr
+					}
+					continue
+				}
+				for _, card := range parsed {
+					allCards = append(allCards, zapimoveisCardToUnified(card))
+				}
+				totalAPICount += len(parsed)
+				continue
+			}
+			log.Printf("%s: no HTML parser available, crawling instead", site)
+		}
+		log.Printf("crawling %s...", site)
+
+		var rawCards []listing.Card
+		var total int
+		var err error
+		siteCfg := cfg
+		siteCfg.BaseURL = siteBaseURL(site, cfg.BaseURL, siteIndex == 0)
+
+		switch site {
+		case "quintoandar":
+			cfg.Site = "quintoandar"
+			var c *quintoandar.Crawler
+			if c, err = quintoandar.NewCrawler(adapter.InputToQuintoAndar(&siteCfg)); err == nil {
+				rawCards, total, err = c.Crawl(ctx)
+			}
+
+			// Check if this site's crawl was limited
+			if cfg.MaxPages > 0 && total > 0 && cfg.MaxPages < 1+(total-1)/cfg.PageSize {
+				anyLimited = true
+			}
+
+			if err != nil && len(rawCards) == 0 {
+				log.Printf("quintoandar: fatal error: %v", err)
+				if crawlError == nil {
+					crawlError = err
+				}
+				continue
+			}
+			if err != nil {
+				log.Printf("quintoandar: warning: partial result: %v", err)
+				if crawlError == nil {
+					crawlError = err
+				}
+			}
+
+			listingURL := quintoandar.ListingURL(cfg.Context)
+			for _, card := range rawCards {
+				unified := adapter.QuintoAndarCardToUnified(
+					card.ID, "quintoandar", card.Page, card.Position, card.Source,
+					listingURL, quintoandar.ImageURL,
+				)
+				if card.Origin != "" {
+					unified.Extra["quintoandar_origin"] = card.Origin
+				}
+				allCards = append(allCards, unified)
+			}
+			totalAPICount += total
+
+		case "zapimoveis":
+			cfg.Site = "zapimoveis"
+			var c *zapimoveis.Crawler
+			if c, err = zapimoveis.NewCrawler(adapter.InputToZapimoveis(&siteCfg)); err == nil {
+				rawCards, total, err = c.Crawl(ctx)
+			}
+
+			// Check if this site's crawl was limited
+			if cfg.MaxPages > 0 && total > 0 && cfg.MaxPages < 1+(total-1)/cfg.PageSize {
+				anyLimited = true
+			}
+
+			if err != nil && len(rawCards) == 0 {
+				log.Printf("zapimoveis: fatal error: %v", err)
+				if crawlError == nil {
+					crawlError = err
+				}
+				continue
+			}
+			if err != nil {
+				log.Printf("zapimoveis: warning: partial result: %v", err)
+				if crawlError == nil {
+					crawlError = err
+				}
+			}
+
+			for _, card := range rawCards {
+				allCards = append(allCards, zapimoveisCardToUnified(card))
+			}
+			totalAPICount += total
+		}
 	}
 
-	cards := make([]*unified.Card, len(rawCards))
-	listingURL := quintoandar.ListingURL(cfg.Context)
-	for i, card := range rawCards {
-		cards[i] = adapter.QuintoAndarCardToUnified(
-			card.ID, cfg.Site, card.Page, card.Position, card.Source,
-			listingURL, quintoandar.ImageURL,
-		)
-		if card.Origin != "" {
-			cards[i].Extra["quintoandar_origin"] = card.Origin
-		}
+	if len(allCards) == 0 && crawlError != nil {
+		log.Fatal(crawlError)
+	}
+	if len(allCards) == 0 {
+		log.Fatal("no listings collected from any site")
 	}
 
 	outputBaseDir := cfg.Out
@@ -169,16 +288,24 @@ func main() {
 	if ferr != nil {
 		log.Fatal(ferr)
 	}
-	if werr := export.WriteCSV(f, cards); werr != nil {
+	if werr := export.WriteCSV(f, allCards); werr != nil {
 		f.Close()
 		log.Fatal(werr)
 	}
 	if cerr := f.Close(); cerr != nil {
 		log.Fatal(cerr)
 	}
-	log.Printf("wrote %d listings to %s (API total: %d)", len(cards), csvPath, total)
-	limited := cfg.MaxPages > 0 && total > 0 && cfg.MaxPages < 1+(total-1)/cfg.PageSize
-	metricData := metrics.Calculate(cards, cfg.Context, flags, total, err != nil || limited)
+	log.Printf("wrote %d listings to %s (API total: %d)", len(allCards), csvPath, totalAPICount)
+
+	// Calculate metrics (with per-site breakdown if multiple sites)
+	var metricData metrics.Report
+	partialResult := crawlError != nil || anyLimited
+	if len(sitesToCrawl) > 1 {
+		metricData = metrics.CalculateBySite(allCards, cfg.Context, flags, totalAPICount, partialResult)
+	} else {
+		metricData = metrics.Calculate(allCards, cfg.Context, flags, totalAPICount, partialResult)
+	}
+
 	metricsPath := csvPath + ".metrics.json"
 	mf, merr := os.Create(metricsPath)
 	if merr != nil {
@@ -205,13 +332,154 @@ func main() {
 		log.Fatal(rerr)
 	}
 	log.Printf("wrote HTML report to %s", reportPath)
-	if err != nil {
-		if errors.Is(err, quintoandar.ErrPageLimit) {
+	if crawlError != nil {
+		if errors.Is(crawlError, quintoandar.ErrPageLimit) {
 			log.Print("the API only serves a limited window of results per search; split the search (-slug, -types) to cover the rest")
 		}
 		os.Exit(1)
 	}
-	if total > 0 && len(cards) != total {
-		log.Printf("note: collected %d of %d; the total drifts over time and partner (classified) listings may not be served by this endpoint", len(cards), total)
+	if totalAPICount > 0 && len(allCards) != totalAPICount {
+		log.Printf("note: collected %d of %d; the total drifts over time and partner (classified) listings may not be served by the endpoints", len(allCards), totalAPICount)
 	}
+}
+
+func zapimoveisCardToUnified(card listing.Card) *unified.Card {
+	u := &unified.Card{
+		ID:       card.ID,
+		Origin:   "zapimoveis",
+		Page:     card.Page,
+		Position: card.Position,
+		Extra:    make(map[string]any),
+	}
+
+	if address, ok := card.Source["address"].(string); ok {
+		u.Address = address
+	}
+	if neighbourhood, ok := card.Source["neighbourhood"].(string); ok {
+		u.Neighbourhood = neighbourhood
+	}
+	if city, ok := card.Source["city"].(string); ok {
+		u.City = city
+	}
+	if typ, ok := card.Source["type"].(string); ok {
+		u.Type = typ
+	}
+	if image, ok := card.Source["coverImage"].(string); ok {
+		u.CoverImage = image
+	}
+	if link, ok := card.Source["url"].(string); ok {
+		u.ListingURL = link
+	}
+	extractField(card.Source, "bedrooms", &u.Bedrooms)
+	extractField(card.Source, "bathrooms", &u.Bathrooms)
+	extractField(card.Source, "suites", &u.Suites)
+	extractField(card.Source, "parkingSpaces", &u.ParkingSpaces)
+	extractField(card.Source, "salePrice", &u.SalePrice)
+	extractField(card.Source, "rent", &u.Rent)
+	extractField(card.Source, "totalCost", &u.TotalCost)
+
+	if forSale, ok := card.Source["forSale"].(bool); ok {
+		u.ForSale = forSale
+	}
+	if forRent, ok := card.Source["forRent"].(bool); ok {
+		u.ForRent = forRent
+	}
+
+	for key, value := range card.Source {
+		if !isStandardField(key) {
+			u.Extra[key] = value
+		}
+	}
+	return u
+}
+
+// htmlParsers lists the sites that can read a saved HTML page instead of crawling.
+var htmlParsers = map[string]func(path string) ([]listing.Card, error){
+	"zapimoveis": zapimoveis.ParseFile,
+}
+
+// parserFiles maps site names to the HTML files given in a comma-separated list.
+// A path with an extension is a file named after the site (zapimoveis.html); a path
+// without one is a folder named after the site whose .html files are all used.
+func parserFiles(list string) (map[string][]string, error) {
+	files := make(map[string][]string)
+	for _, p := range strings.Split(list, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		ext := filepath.Ext(p)
+		name := strings.ToLower(strings.TrimSuffix(filepath.Base(filepath.Clean(p)), ext))
+		if ext != "" {
+			files[name] = append(files[name], p)
+			continue
+		}
+		entries, err := os.ReadDir(p)
+		if err != nil {
+			return nil, fmt.Errorf("-parsers folder %q: %w", p, err)
+		}
+		found := 0
+		for _, e := range entries {
+			if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".html") {
+				files[name] = append(files[name], filepath.Join(p, e.Name()))
+				found++
+			}
+		}
+		if found == 0 {
+			return nil, fmt.Errorf("-parsers folder %q has no .html files", p)
+		}
+	}
+	return files, nil
+}
+
+// parseSiteFiles parses every file for a site; Page is the 1-based file index and
+// listings repeated across files (same ID) are kept once.
+func parseSiteFiles(parse func(string) ([]listing.Card, error), paths []string) ([]listing.Card, error) {
+	var cards []listing.Card
+	seen := map[string]bool{}
+	for i, path := range paths {
+		parsed, err := parse(path)
+		if err != nil {
+			return cards, fmt.Errorf("%s: %w", path, err)
+		}
+		for _, c := range parsed {
+			if seen[c.ID] {
+				continue
+			}
+			seen[c.ID] = true
+			c.Page = i + 1
+			c.Position = len(cards) + 1
+			cards = append(cards, c)
+		}
+	}
+	return cards, nil
+}
+
+// Helper functions for field extraction
+func extractField(source map[string]any, key string, target **float64) {
+	if val, ok := source[key]; ok {
+		switch v := val.(type) {
+		case float64:
+			*target = &v
+		case float32:
+			fv := float64(v)
+			*target = &fv
+		case int:
+			fv := float64(v)
+			*target = &fv
+		case int64:
+			fv := float64(v)
+			*target = &fv
+		}
+	}
+}
+
+func isStandardField(key string) bool {
+	fields := map[string]bool{
+		"id": true, "address": true, "neighbourhood": true, "city": true, "type": true,
+		"area": true, "bedrooms": true, "bathrooms": true, "suites": true, "parkingSpaces": true,
+		"salePrice": true, "rent": true, "totalCost": true, "forSale": true, "forRent": true,
+		"regionName": true, "title": true, "description": true, "status": true, "coverImage": true, "url": true,
+	}
+	return fields[key]
 }
