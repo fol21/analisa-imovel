@@ -99,7 +99,7 @@ func siteBaseURL(site, override string, primary bool) string {
 func main() {
 	var headers headerFlags
 	cfg := input.Config{Site: "quintoandar,zapimoveis", Logf: log.Printf}
-	var types string
+	var types, parsers string
 	flag.StringVar(&cfg.Site, "site", cfg.Site, `data source: "quintoandar", "zapimoveis", or comma-separated list (default: all sites)`)
 	flag.StringVar(&cfg.BaseURL, "base", "", "API base URL override for the first selected site")
 	flag.StringVar(&cfg.Slug, "slug", "botafogo-rio-de-janeiro-rj-brasil", "location slug from the search page URL")
@@ -120,6 +120,7 @@ func main() {
 	flag.StringVar(&cfg.Cookie, "cookie", os.Getenv("QA_COOKIE"), "Cookie header copied from your browser (or QA_COOKIE env var)")
 	flag.Var(&headers, "header", `extra header "Name: value" (repeatable), e.g. x-ab-test`)
 	flag.StringVar(&cfg.UserAgent, "user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "User-Agent header")
+	flag.StringVar(&parsers, "parsers", "", "comma-separated HTML files named after a site (e.g. zapimoveis.html); parsed instead of crawling, ignoring filter flags")
 	flag.StringVar(&cfg.Out, "out", "", "base output directory (default out; each run writes to a named subdirectory)")
 	flag.Parse()
 	flags := recordedFlags(flag.CommandLine)
@@ -156,12 +157,35 @@ func main() {
 	defer stop()
 
 	// Crawl all specified sites
+	files, perr := parserFiles(parsers)
+	if perr != nil {
+		log.Fatal(perr)
+	}
 	var allCards []*unified.Card
 	var totalAPICount int
 	var crawlError error
 	var anyLimited bool
 
 	for siteIndex, site := range sitesToCrawl {
+		if paths, ok := files[site]; ok {
+			if parse, ok := htmlParsers[site]; ok {
+				log.Printf("parsing %s from %d file(s)...", site, len(paths))
+				parsed, perr := parseSiteFiles(parse, paths)
+				if perr != nil {
+					log.Printf("%s: fatal error: %v", site, perr)
+					if crawlError == nil {
+						crawlError = perr
+					}
+					continue
+				}
+				for _, card := range parsed {
+					allCards = append(allCards, zapimoveisCardToUnified(card))
+				}
+				totalAPICount += len(parsed)
+				continue
+			}
+			log.Printf("%s: no HTML parser available, crawling instead", site)
+		}
 		log.Printf("crawling %s...", site)
 
 		var rawCards []listing.Card
@@ -237,56 +261,7 @@ func main() {
 			}
 
 			for _, card := range rawCards {
-				unified := &unified.Card{
-					ID:       card.ID,
-					Origin:   "zapimoveis",
-					Page:     card.Page,
-					Position: card.Position,
-					Extra:    make(map[string]any),
-				}
-
-				// Extract fields from zapimoveis source
-				if address, ok := card.Source["address"].(string); ok {
-					unified.Address = address
-				}
-				if neighbourhood, ok := card.Source["neighbourhood"].(string); ok {
-					unified.Neighbourhood = neighbourhood
-				}
-				if city, ok := card.Source["city"].(string); ok {
-					unified.City = city
-				}
-				if typ, ok := card.Source["type"].(string); ok {
-					unified.Type = typ
-				}
-				if image, ok := card.Source["coverImage"].(string); ok {
-					unified.CoverImage = image
-				}
-
-				// Numeric fields
-				extractField(card.Source, "area", &unified.Area)
-				extractField(card.Source, "bedrooms", &unified.Bedrooms)
-				extractField(card.Source, "bathrooms", &unified.Bathrooms)
-				extractField(card.Source, "suites", &unified.Suites)
-				extractField(card.Source, "parkingSpaces", &unified.ParkingSpaces)
-				extractField(card.Source, "salePrice", &unified.SalePrice)
-				extractField(card.Source, "rent", &unified.Rent)
-				extractField(card.Source, "totalCost", &unified.TotalCost)
-
-				if forSale, ok := card.Source["forSale"].(bool); ok {
-					unified.ForSale = forSale
-				}
-				if forRent, ok := card.Source["forRent"].(bool); ok {
-					unified.ForRent = forRent
-				}
-
-				// Preserve extra fields
-				for key, value := range card.Source {
-					if !isStandardField(key) {
-						unified.Extra[key] = value
-					}
-				}
-
-				allCards = append(allCards, unified)
+				allCards = append(allCards, zapimoveisCardToUnified(card))
 			}
 			totalAPICount += total
 		}
@@ -368,6 +343,118 @@ func main() {
 	}
 }
 
+func zapimoveisCardToUnified(card listing.Card) *unified.Card {
+	u := &unified.Card{
+		ID:       card.ID,
+		Origin:   "zapimoveis",
+		Page:     card.Page,
+		Position: card.Position,
+		Extra:    make(map[string]any),
+	}
+
+	if address, ok := card.Source["address"].(string); ok {
+		u.Address = address
+	}
+	if neighbourhood, ok := card.Source["neighbourhood"].(string); ok {
+		u.Neighbourhood = neighbourhood
+	}
+	if city, ok := card.Source["city"].(string); ok {
+		u.City = city
+	}
+	if typ, ok := card.Source["type"].(string); ok {
+		u.Type = typ
+	}
+	if image, ok := card.Source["coverImage"].(string); ok {
+		u.CoverImage = image
+	}
+	if link, ok := card.Source["url"].(string); ok {
+		u.ListingURL = link
+	}
+	extractField(card.Source, "bedrooms", &u.Bedrooms)
+	extractField(card.Source, "bathrooms", &u.Bathrooms)
+	extractField(card.Source, "suites", &u.Suites)
+	extractField(card.Source, "parkingSpaces", &u.ParkingSpaces)
+	extractField(card.Source, "salePrice", &u.SalePrice)
+	extractField(card.Source, "rent", &u.Rent)
+	extractField(card.Source, "totalCost", &u.TotalCost)
+
+	if forSale, ok := card.Source["forSale"].(bool); ok {
+		u.ForSale = forSale
+	}
+	if forRent, ok := card.Source["forRent"].(bool); ok {
+		u.ForRent = forRent
+	}
+
+	for key, value := range card.Source {
+		if !isStandardField(key) {
+			u.Extra[key] = value
+		}
+	}
+	return u
+}
+
+// htmlParsers lists the sites that can read a saved HTML page instead of crawling.
+var htmlParsers = map[string]func(path string) ([]listing.Card, error){
+	"zapimoveis": zapimoveis.ParseFile,
+}
+
+// parserFiles maps site names to the HTML files given in a comma-separated list.
+// A path with an extension is a file named after the site (zapimoveis.html); a path
+// without one is a folder named after the site whose .html files are all used.
+func parserFiles(list string) (map[string][]string, error) {
+	files := make(map[string][]string)
+	for _, p := range strings.Split(list, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		ext := filepath.Ext(p)
+		name := strings.ToLower(strings.TrimSuffix(filepath.Base(filepath.Clean(p)), ext))
+		if ext != "" {
+			files[name] = append(files[name], p)
+			continue
+		}
+		entries, err := os.ReadDir(p)
+		if err != nil {
+			return nil, fmt.Errorf("-parsers folder %q: %w", p, err)
+		}
+		found := 0
+		for _, e := range entries {
+			if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".html") {
+				files[name] = append(files[name], filepath.Join(p, e.Name()))
+				found++
+			}
+		}
+		if found == 0 {
+			return nil, fmt.Errorf("-parsers folder %q has no .html files", p)
+		}
+	}
+	return files, nil
+}
+
+// parseSiteFiles parses every file for a site; Page is the 1-based file index and
+// listings repeated across files (same ID) are kept once.
+func parseSiteFiles(parse func(string) ([]listing.Card, error), paths []string) ([]listing.Card, error) {
+	var cards []listing.Card
+	seen := map[string]bool{}
+	for i, path := range paths {
+		parsed, err := parse(path)
+		if err != nil {
+			return cards, fmt.Errorf("%s: %w", path, err)
+		}
+		for _, c := range parsed {
+			if seen[c.ID] {
+				continue
+			}
+			seen[c.ID] = true
+			c.Page = i + 1
+			c.Position = len(cards) + 1
+			cards = append(cards, c)
+		}
+	}
+	return cards, nil
+}
+
 // Helper functions for field extraction
 func extractField(source map[string]any, key string, target **float64) {
 	if val, ok := source[key]; ok {
@@ -392,7 +479,7 @@ func isStandardField(key string) bool {
 		"id": true, "address": true, "neighbourhood": true, "city": true, "type": true,
 		"area": true, "bedrooms": true, "bathrooms": true, "suites": true, "parkingSpaces": true,
 		"salePrice": true, "rent": true, "totalCost": true, "forSale": true, "forRent": true,
-		"regionName": true, "title": true, "description": true, "status": true, "coverImage": true,
+		"regionName": true, "title": true, "description": true, "status": true, "coverImage": true, "url": true,
 	}
 	return fields[key]
 }

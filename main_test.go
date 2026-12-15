@@ -379,3 +379,29 @@ func TestCLIMetrics(t *testing.T) {
 		})
 	}
 }
+
+func TestParserFiles(t *testing.T) {
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "zapimoveis")
+	empty := filepath.Join(dir, "quintoandar")
+	for _, d := range []string{folder, empty} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{"b.html", "a.HTML", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(folder, n), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := parserFiles("x\\Zapimoveis.html," + folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(files["zapimoveis"]); got != 3 {
+		t.Fatalf("zapimoveis files = %v", files["zapimoveis"])
+	}
+	if _, err := parserFiles(empty); err == nil {
+		t.Fatal("expected error for empty folder")
+	}
+}

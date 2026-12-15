@@ -64,6 +64,7 @@ Flags:
 | `-delay` | `300ms` | Minimum interval between requests (shared) |
 | `-retries` | `3` | Retries per page on transient errors |
 | `-max-pages` | `0` | Page limit (0 = until the end) |
+| `-parsers` | | Comma-separated saved HTML files named after a site (e.g. `zapimoveis.html`). A matching site is parsed from the file instead of crawled; filter flags are ignored for it. Only `zapimoveis` has a parser; other sites still crawl |
 | `-cookie` / `QA_COOKIE` | empty | Optional Cookie header |
 | `-header` | none | Extra header `"Name: value"`, repeatable |
 | `-user-agent` | Chrome-like | User-Agent header |
@@ -106,6 +107,28 @@ go run . -site quintoandar,zapimoveis
 ```
 
 The HTML report and JSON metrics include per-site breakdowns and consolidated totals. Sites run sequentially in the selected order. A failure in one site does not prevent the others from running; collected results are saved as partial and the command exits with status 1.
+
+## Parser mode (saved HTML instead of crawling)
+
+Instead of crawling a site, you can parse a results page saved from your browser (filters already applied there). Pass `-parsers` with a comma-separated list of HTML file paths. The file name without its extension must be the site name, e.g. `zapimoveis.html`.
+
+```powershell
+# parse only the saved Zapimoveis page
+go run . -site zapimoveis -parsers samples\zapimoveis.html
+
+# parse every .html file in a folder named after the site
+go run . -site zapimoveis -parsers .\zapimoveis
+# Zapimoveis from the saved page, QuintoAndar crawled as usual
+go run . -site quintoandar,zapimoveis -parsers samples\zapimoveis.html -context SALE
+```
+
+Rules:
+
+- Before a site runs, the tool looks for a file named after it. If one is given and the site has a parser, the file is parsed and the crawler is skipped; otherwise the site is crawled normally (a note is logged when a file has no parser).
+- A path without an extension is treated as a folder, whose name must be the site name (e.g. `.\zapimoveis` with `page1.html`, `page2.html`). Every `.html` file inside is parsed, in name order, and listings repeated across files are kept once. A missing folder or one without `.html` files is an error.
+- The page is assumed to be already filtered: `-price`, `-bedrooms`, `-slug`, `-max-pages` and the other filter/crawl flags have no effect on a parsed site. `-slug` and `-context` still name the output directory and feed the metrics.
+- Each listing is marked for sale or rent from its own card, and the CSV, metrics JSON and HTML report are generated as usual. Fields missing from the HTML (e.g. suites) are left empty; condo, IPTU, tag and url are added as extra columns.
+- Currently only `zapimoveis` has a parser (`src/zapimoveis/parser.go`).
 
 ## Test
 
