@@ -130,6 +130,113 @@ func TestCrawlPageFailuresReturnPartialResult(t *testing.T) {
 	}
 }
 
+func TestRateLimitWait(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		header string
+		want   time.Duration
+		bad    bool
+	}{
+		{"", time.Minute, false},
+		{"5", time.Minute, false},
+		{"120", 2 * time.Minute, false},
+		{now.Add(90 * time.Second).Format(http.TimeFormat), 90 * time.Second, false},
+		{now.Add(-time.Minute).Format(http.TimeFormat), time.Minute, false},
+		{"invalid", 0, true},
+		{"18446744073709551615", 0, true},
+	} {
+		got, err := rateLimitWait(tc.header, now)
+		if (err != nil) != tc.bad || got != tc.want {
+			t.Errorf("rateLimitWait(%q) = %s, %v; want %s, bad=%t", tc.header, got, err, tc.want, tc.bad)
+		}
+	}
+}
+
+func TestRateLimitPausesAllWorkers(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", "120")
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	paused := make(chan struct{}, 1)
+	c, _ := NewCrawler(Config{Retries: 1, Logf: func(string, ...any) { paused <- struct{}{} }})
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+	done := make(chan error, 2)
+	go func() {
+		_, err := c.doRequest(ctx, req)
+		done <- err
+	}()
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("request did not enter the rate-limit pause")
+	}
+	c.rateMu.Lock()
+	wait := time.Until(c.retryAfter)
+	c.rateMu.Unlock()
+	if wait < 119*time.Second || wait > 120*time.Second {
+		cancel()
+		t.Fatalf("shared pause = %s, want approximately 120s", wait)
+	}
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+		_, err := c.doRequest(ctx, req)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		cancel()
+		t.Fatalf("request returned before the pause ended: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			if err != context.Canceled {
+				t.Errorf("expected cancellation, got %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("request did not stop after cancellation")
+		}
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("sent %d requests during pause, want 1", got)
+	}
+}
+
+func TestCrawlStopsOnBlockOrExhaustedRateLimit(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if serveTestLocation(w, r) {
+					return
+				}
+				requests.Add(1)
+				if r.URL.Query().Get("page") == "1" {
+					_, _ = w.Write([]byte(`{"search":{"totalCount":4,"result":{"listings":[{"listing":{"id":"1"}}]}}}`))
+					return
+				}
+				http.Error(w, "blocked", status)
+			}))
+			defer server.Close()
+			c, _ := NewCrawler(Config{BaseURL: server.URL, Slug: "botafogo-rio-de-janeiro-rj-brasil", PageSize: 1, Workers: 1})
+			cards, total, err := c.Crawl(context.Background())
+			if err == nil || total != 4 || len(cards) != 1 {
+				t.Fatalf("total=%d cards=%d error=%v", total, len(cards), err)
+			}
+			if got := requests.Load(); got != 2 {
+				t.Fatalf("sent %d listing requests, want 2", got)
+			}
+		})
+	}
+}
+
 func TestCrawlResolvesSlugForEveryPage(t *testing.T) {
 	var locationLookups, listingRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

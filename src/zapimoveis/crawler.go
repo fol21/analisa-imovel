@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -51,9 +52,16 @@ type Range struct {
 
 // Crawler fetches listings from zapimoveis API.
 type Crawler struct {
-	cfg  Config
-	http *http.Client
+	cfg        Config
+	http       *http.Client
+	rateMu     sync.Mutex
+	retryAfter time.Time
 }
+
+const minimumRateLimitWait = time.Minute
+
+var errBlocked = errors.New("access blocked")
+var errRateLimited = errors.New("rate limit reached")
 
 // NewCrawler creates a zapimoveis crawler.
 func NewCrawler(cfg Config) (*Crawler, error) {
@@ -150,6 +158,8 @@ func (c *Crawler) Crawl(ctx context.Context) ([]listing.Card, int, error) {
 
 	// Fetch remaining pages with workers
 	if pageCount > 1 {
+		pageCtx, cancelPages := context.WithCancel(ctx)
+		defer cancelPages()
 		pages := make(chan int, pageCount-1)
 		type pageResult struct {
 			page int
@@ -165,7 +175,7 @@ func (c *Crawler) Crawl(ctx context.Context) ([]listing.Card, int, error) {
 				defer wg.Done()
 				for page := range pages {
 					select {
-					case <-ctx.Done():
+					case <-pageCtx.Done():
 						return
 					default:
 					}
@@ -176,9 +186,12 @@ func (c *Crawler) Crawl(ctx context.Context) ([]listing.Card, int, error) {
 						continue
 					}
 
-					resp, err := c.doRequest(ctx, req)
+					resp, err := c.doRequest(pageCtx, req)
 					if err != nil {
 						results <- pageResult{err: fmt.Errorf("failed to fetch page %d: %w", page, err)}
+						if errors.Is(err, errBlocked) || errors.Is(err, errRateLimited) {
+							cancelPages()
+						}
 						continue
 					}
 
@@ -218,7 +231,7 @@ func (c *Crawler) Crawl(ctx context.Context) ([]listing.Card, int, error) {
 		for result := range results {
 			if result.err != nil {
 				c.cfg.Logf("zapimoveis: error fetching pages: %v", result.err)
-				if pageErr == nil {
+				if pageErr == nil || errors.Is(result.err, errBlocked) || errors.Is(result.err, errRateLimited) {
 					pageErr = result.err
 				}
 				continue
@@ -389,6 +402,9 @@ func (c *Crawler) doRequest(ctx context.Context, req *http.Request) (*http.Respo
 			}
 		}
 
+		if err := c.waitForRateLimit(ctx); err != nil {
+			return nil, err
+		}
 		resp, err := c.http.Do(req)
 		if err != nil {
 			if attempt < c.cfg.Retries {
@@ -401,7 +417,24 @@ func (c *Crawler) doRequest(ctx context.Context, req *http.Request) (*http.Respo
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if resp.StatusCode == 401 || resp.StatusCode == 403 {
-				return nil, fmt.Errorf("authentication failed (%d): %s", resp.StatusCode, string(body))
+				return nil, fmt.Errorf("%w (HTTP %d): %s", errBlocked, resp.StatusCode, string(body))
+			}
+			if resp.StatusCode == http.StatusTooManyRequests {
+				wait, err := rateLimitWait(resp.Header.Get("Retry-After"), time.Now())
+				if err != nil {
+					return nil, fmt.Errorf("%w: invalid Retry-After: %w", errRateLimited, err)
+				}
+				c.rateMu.Lock()
+				until := time.Now().Add(wait)
+				if until.After(c.retryAfter) {
+					c.retryAfter = until
+				}
+				c.rateMu.Unlock()
+				if attempt < c.cfg.Retries {
+					c.cfg.Logf("zapimoveis: HTTP 429; pausing requests for at least %s", wait)
+					continue
+				}
+				return nil, fmt.Errorf("%w (HTTP 429): %s", errRateLimited, string(body))
 			}
 			if attempt < c.cfg.Retries && resp.StatusCode >= 500 {
 				continue
@@ -422,6 +455,47 @@ func (c *Crawler) doRequest(ctx context.Context, req *http.Request) (*http.Respo
 	}
 
 	return nil, fmt.Errorf("max retries exceeded")
+}
+
+func rateLimitWait(header string, now time.Time) (time.Duration, error) {
+	if header == "" {
+		return minimumRateLimitWait, nil
+	}
+	var wait time.Duration
+	if seconds, err := strconv.ParseUint(strings.TrimSpace(header), 10, 64); err == nil {
+		if seconds > uint64(math.MaxInt64/int64(time.Second)) {
+			return 0, fmt.Errorf("delay is too large")
+		}
+		wait = time.Duration(seconds) * time.Second
+	} else {
+		date, err := http.ParseTime(strings.TrimSpace(header))
+		if err != nil {
+			return 0, err
+		}
+		wait = date.Sub(now)
+	}
+	if wait < minimumRateLimitWait {
+		wait = minimumRateLimitWait
+	}
+	return wait, nil
+}
+
+func (c *Crawler) waitForRateLimit(ctx context.Context) error {
+	for {
+		c.rateMu.Lock()
+		wait := time.Until(c.retryAfter)
+		c.rateMu.Unlock()
+		if wait <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
 }
 
 // decodeResponse accepts the JSON returned by the API or a base64-encoded JSON body.

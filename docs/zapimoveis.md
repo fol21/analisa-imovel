@@ -69,7 +69,7 @@ The zapimoveis crawler:
    - `pricingInfos.price` → `salePrice` (SALE) or `rent` (RENT)
    - `bedrooms` / `bathrooms` / `suites` / `parkingSpaces` arrays → extract first value
    - `address` fields → `neighborhood`, `city`, `state`
-5. **Stops** on 401/403 (blocked), retries on transient errors, and respects `-max-pages`. Failed pages are reported as partial results.
+5. **Stops** on 401/403 (blocked). On HTTP 429, pauses new requests from all workers for at least 60 seconds or the longer `Retry-After` delay, then retries up to `-retries`. Requests already in flight may complete. Failed pages are reported as partial results; `-max-pages` limits the crawl.
 
 ## 6. Comparison with QuintoAndar
 
