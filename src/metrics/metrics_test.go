@@ -85,6 +85,41 @@ func TestEmptyAndSinglePriceJSON(t *testing.T) {
 	}
 }
 
+func TestCalculateCheapestListings(t *testing.T) {
+	cards := []*unified.Card{
+		{ID: "expensive", Origin: "b", ListingURL: "https://example.test/expensive", SalePrice: float64Ptr(400), Area: float64Ptr(40)},
+		{ID: "cheap-b", Origin: "b", ListingURL: "https://example.test/cheap-b", SalePrice: float64Ptr(100)},
+		{ID: "cheap-a", Origin: "a", ListingURL: "https://example.test/cheap-a", SalePrice: float64Ptr(100), Bedrooms: float64Ptr(2)},
+		{ID: "middle", SalePrice: float64Ptr(200)},
+		{ID: "missing", SalePrice: nil},
+		{ID: "nan", SalePrice: float64Ptr(math.NaN())},
+	}
+	report := Calculate(cards, "SALE", nil, 0, false)
+	if len(report.Cheapest) != 4 {
+		t.Fatalf("cheapest count = %d, want 4", len(report.Cheapest))
+	}
+	if report.Cheapest[0].ID != "cheap-a" || report.Cheapest[1].ID != "cheap-b" {
+		t.Fatalf("unexpected cheapest order: %+v", report.Cheapest)
+	}
+	if report.Cheapest[0].Rank != 1 || report.Cheapest[0].Price != 100 {
+		t.Fatalf("unexpected first cheapest: %+v", report.Cheapest[0])
+	}
+}
+
+func TestCalculateLimitsCheapestListingsToTen(t *testing.T) {
+	cards := make([]*unified.Card, 12)
+	for i := range cards {
+		cards[i] = &unified.Card{ID: string(rune('a' + i)), SalePrice: float64Ptr(float64(12 - i))}
+	}
+	report := Calculate(cards, "SALE", nil, 0, false)
+	if len(report.Cheapest) != 10 {
+		t.Fatalf("cheapest count = %d, want 10", len(report.Cheapest))
+	}
+	if report.Cheapest[9].Price != 10 {
+		t.Fatalf("tenth cheapest = %v, want 10", report.Cheapest[9].Price)
+	}
+}
+
 func float64Ptr(value float64) *float64 {
 	return &value
 }

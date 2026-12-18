@@ -56,6 +56,28 @@ func TestWriteHTMLRentAndEmpty(t *testing.T) {
 	}
 }
 
+func TestWriteHTMLCheapestListings(t *testing.T) {
+	var out bytes.Buffer
+	price := 125000.50
+	data := metrics.Report{
+		Flags:  map[string]string{"context": "SALE"},
+		Prices: metrics.Percentiles{Field: "salePrice", Count: 1, Average: &price},
+		Cheapest: []metrics.CheapestListing{{
+			Rank: 1, ID: "listing-1", Origin: "quintoandar",
+			ListingURL: "https://example.test/listing-1",
+			Address:    "Rua Um, 10", Price: price,
+		}},
+	}
+	if err := WriteHTML(&out, data); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Top 10 mais baratos", "R$ 125.000,50", "Rua Um, 10", "https://example.test/listing-1"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+}
+
 type errorWriter struct{}
 
 func (errorWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }

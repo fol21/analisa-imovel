@@ -26,15 +26,32 @@ type Percentiles struct {
 	P50     *float64 `json:"p50"`
 }
 
+type CheapestListing struct {
+	Rank          int      `json:"rank"`
+	ID            string   `json:"id"`
+	Origin        string   `json:"origin,omitempty"`
+	ListingURL    string   `json:"listing_url,omitempty"`
+	Address       string   `json:"address,omitempty"`
+	Neighbourhood string   `json:"neighbourhood,omitempty"`
+	City          string   `json:"city,omitempty"`
+	Area          *float64 `json:"area,omitempty"`
+	Bedrooms      *float64 `json:"bedrooms,omitempty"`
+	Bathrooms     *float64 `json:"bathrooms,omitempty"`
+	Suites        *float64 `json:"suites,omitempty"`
+	ParkingSpaces *float64 `json:"parking_spaces,omitempty"`
+	Price         float64  `json:"price"`
+}
+
 type Report struct {
-	Site      string                 `json:"site,omitempty"`  // Data source identifier (e.g., "quintoandar", "zapimoveis")
-	Flags     map[string]string      `json:"flags"`
-	Collected int                    `json:"collected"`
-	APITotal  int                    `json:"api_total"`
-	Partial   bool                   `json:"partial"`
-	Averages  map[string]Average     `json:"averages"`
-	Prices    Percentiles            `json:"prices"`
-	PerSite   map[string]Report      `json:"per_site,omitempty"` // Aggregated per-site metrics (top-level only)
+	Site      string             `json:"site,omitempty"` // Data source identifier (e.g., "quintoandar", "zapimoveis")
+	Flags     map[string]string  `json:"flags"`
+	Collected int                `json:"collected"`
+	APITotal  int                `json:"api_total"`
+	Partial   bool               `json:"partial"`
+	Averages  map[string]Average `json:"averages"`
+	Prices    Percentiles        `json:"prices"`
+	Cheapest  []CheapestListing  `json:"cheapest"`
+	PerSite   map[string]Report  `json:"per_site,omitempty"` // Aggregated per-site metrics (top-level only)
 }
 
 // Calculate uses only finite values from the unified listing model.
@@ -89,6 +106,7 @@ func Calculate(cards []*unified.Card, context string, flags map[string]string, t
 		mean := sum / float64(len(values))
 		average = &mean
 	}
+	cheapest := cheapestListings(cards, priceValue)
 	return Report{
 		Flags: flags, Collected: len(cards), APITotal: total, Partial: partial,
 		Averages: averages,
@@ -97,7 +115,47 @@ func Calculate(cards []*unified.Card, context string, flags map[string]string, t
 			P99: percentile(values, 0.99), P95: percentile(values, 0.95),
 			P90: percentile(values, 0.90), P50: percentile(values, 0.50),
 		},
+		Cheapest: cheapest,
 	}
+}
+
+func cheapestListings(cards []*unified.Card, priceValue func(*unified.Card) *float64) []CheapestListing {
+	type pricedCard struct {
+		card  *unified.Card
+		price float64
+	}
+	priced := make([]pricedCard, 0, len(cards))
+	for _, card := range cards {
+		if card == nil {
+			continue
+		}
+		if value, ok := number(priceValue(card)); ok {
+			priced = append(priced, pricedCard{card: card, price: value})
+		}
+	}
+	sort.SliceStable(priced, func(i, j int) bool {
+		if priced[i].price != priced[j].price {
+			return priced[i].price < priced[j].price
+		}
+		if priced[i].card.Origin != priced[j].card.Origin {
+			return priced[i].card.Origin < priced[j].card.Origin
+		}
+		return priced[i].card.ID < priced[j].card.ID
+	})
+	if len(priced) > 10 {
+		priced = priced[:10]
+	}
+	result := make([]CheapestListing, 0, len(priced))
+	for i, item := range priced {
+		card := item.card
+		result = append(result, CheapestListing{
+			Rank: i + 1, ID: card.ID, Origin: card.Origin, ListingURL: card.ListingURL,
+			Address: card.Address, Neighbourhood: card.Neighbourhood, City: card.City,
+			Area: card.Area, Bedrooms: card.Bedrooms, Bathrooms: card.Bathrooms,
+			Suites: card.Suites, ParkingSpaces: card.ParkingSpaces, Price: item.price,
+		})
+	}
+	return result
 }
 
 // CalculateBySite groups cards by site and calculates metrics for each, then merges into consolidated report.

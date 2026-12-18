@@ -21,6 +21,7 @@ type page struct {
 	Location, Site, Context, Types, Status, PriceLabel string
 	Collected, APITotal, PriceCount                    int
 	Averages, Prices, Filters                          []item
+	Cheapest                                           []metrics.CheapestListing
 	HasPerSite                                         bool
 	PerSiteReports                                     map[string]page
 }
@@ -37,6 +38,7 @@ func WriteHTML(w io.Writer, data metrics.Report) error {
 		APITotal:   data.APITotal,
 		PriceCount: data.Prices.Count,
 		PriceLabel: data.Prices.Field,
+		Cheapest:   data.Cheapest,
 		HasPerSite: len(data.PerSite) > 0,
 	}
 	if data.Partial {
@@ -54,7 +56,7 @@ func WriteHTML(w io.Writer, data metrics.Report) error {
 	case "totalCost":
 		p.PriceLabel = "Custo total"
 	}
-	
+
 	// Populate main averages and prices
 	for _, field := range []struct{ key, label, unit string }{
 		{"area", "Área", "m²"},
@@ -86,7 +88,7 @@ func WriteHTML(w io.Writer, data metrics.Report) error {
 		}
 		p.Prices = append(p.Prices, item{Label: percentile.label, Value: value})
 	}
-	
+
 	// Populate per-site reports if available
 	if p.HasPerSite {
 		p.PerSiteReports = make(map[string]page)
@@ -105,7 +107,7 @@ func WriteHTML(w io.Writer, data metrics.Report) error {
 			case "totalCost":
 				sitePriceLabel = "Custo total"
 			}
-			
+
 			sitePage := page{
 				Location:   data.Flags["slug"],
 				Site:       siteKey,
@@ -115,8 +117,9 @@ func WriteHTML(w io.Writer, data metrics.Report) error {
 				APITotal:   siteData.APITotal,
 				PriceCount: siteData.Prices.Count,
 				PriceLabel: sitePriceLabel,
+				Cheapest:   siteData.Cheapest,
 			}
-			
+
 			for _, field := range []struct{ key, label, unit string }{
 				{"area", "Área", "m²"},
 				{"bedrooms", "Quartos", "quartos"},
@@ -131,7 +134,7 @@ func WriteHTML(w io.Writer, data metrics.Report) error {
 				}
 				sitePage.Averages = append(sitePage.Averages, item{Label: field.label, Value: value, Count: avg.Count})
 			}
-			
+
 			for _, percentile := range []struct {
 				label string
 				value *float64
@@ -148,7 +151,7 @@ func WriteHTML(w io.Writer, data metrics.Report) error {
 				}
 				sitePage.Prices = append(sitePage.Prices, item{Label: percentile.label, Value: value})
 			}
-			
+
 			p.PerSiteReports[siteKey] = sitePage
 		}
 	}
@@ -205,7 +208,9 @@ func decimal(value float64) string {
 	return sign + integer + "," + fraction
 }
 
-var reportTemplate = template.Must(template.New("report").Parse(`<!DOCTYPE html>
+var reportTemplate = template.Must(template.New("report").Funcs(template.FuncMap{
+	"brl": func(value float64) string { return "R$ " + decimal(value) },
+}).Parse(`<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
@@ -230,6 +235,11 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 8px 20px; }
 dd { margin: 0; overflow-wrap: anywhere; }
 .per-site { margin-top: 20px; border-top: 2px solid #ddd; padding-top: 20px; }
 .per-site-header { color: #666; font-weight: bold; margin-bottom: 12px; }
+.table-wrap { overflow-x: auto; }
+table { width: max-content; border-collapse: collapse; margin-top: 8px; }
+th, td { padding: 8px; border-bottom: 1px solid #ddd; text-align: left; vertical-align: top; }
+th { color: #555; background: #f5f5f5; }
+a { color: #333; }
 @media (max-width: 480px) { dl { grid-template-columns: 1fr; gap: 2px; } dd { margin-bottom: 8px; } }
 </style>
 </head>
@@ -246,6 +256,14 @@ dd { margin: 0; overflow-wrap: anywhere; }
 <section><h2>Média e percentis de {{.PriceLabel}}</h2><p class="note">Amostra: {{.PriceCount}} imóveis com preço disponível.</p><div class="grid">
 {{range .Prices}}<div class="card"><div class="label">{{.Label}}</div><div class="value">{{.Value}}</div></div>{{end}}
 </div><p class="note">A média é aritmética; os percentis usam interpolação linear sobre os preços disponíveis.</p>{{if .HasPerSite}}<div class="per-site"><div class="per-site-header">Dados consolidados de múltiplos sites</div></div>{{end}}</section>
+{{if .Cheapest}}<section><h2>Top 10 mais baratos</h2><div class="table-wrap"><table>
+<thead><tr><th>Posição</th><th>Preço</th><th>Imóvel</th><th>Origem</th><th>Área</th><th>Quartos</th><th>Banheiros</th><th>Suítes</th><th>Vagas</th></tr></thead>
+<tbody>{{range .Cheapest}}<tr>
+<td>{{.Rank}}</td><td>{{brl .Price}}</td>
+<td>{{if .ListingURL}}<a href="{{.ListingURL}}">{{else}}<span>{{end}}{{if .Address}}{{.Address}}{{else}}{{if .Neighbourhood}}{{.Neighbourhood}}{{else}}{{if .City}}{{.City}}{{else}}{{.ID}}{{end}}{{end}}{{end}}{{if .ListingURL}}</a>{{else}}</span>{{end}}</td>
+<td>{{.Origin}}</td><td>{{if .Area}}{{.Area}}{{else}}-{{end}}</td><td>{{if .Bedrooms}}{{.Bedrooms}}{{else}}-{{end}}</td><td>{{if .Bathrooms}}{{.Bathrooms}}{{else}}-{{end}}</td><td>{{if .Suites}}{{.Suites}}{{else}}-{{end}}</td><td>{{if .ParkingSpaces}}{{.ParkingSpaces}}{{else}}-{{end}}</td>
+</tr>{{end}}</tbody>
+</table></div></section>{{else}}<section><h2>Top 10 mais baratos</h2><p>Não disponível.</p></section>{{end}}
 {{if .HasPerSite}}{{range $siteName, $siteData := .PerSiteReports}}<section><h2>Métricas do site: {{$siteName}}</h2><div class="grid">
 <div class="card"><div class="label">Imóveis coletados</div><div class="value">{{$siteData.Collected}} imóveis</div></div>
 <div class="card"><div class="label">Total informado pela API</div><div class="value">{{$siteData.APITotal}} imóveis</div></div>
@@ -253,7 +271,14 @@ dd { margin: 0; overflow-wrap: anywhere; }
 {{range $siteData.Averages}}<div class="card"><div class="label">{{.Label}}</div><div class="value">{{.Value}}</div><div class="note">Amostra: {{.Count}} imóveis</div></div>{{end}}
 </div><h3>Média e percentis de {{$siteData.PriceLabel}}</h3><p class="note">Amostra: {{$siteData.PriceCount}} imóveis com preço disponível.</p><div class="grid">
 {{range $siteData.Prices}}<div class="card"><div class="label">{{.Label}}</div><div class="value">{{.Value}}</div></div>{{end}}
-</div></section>{{end}}{{end}}
+</div>{{if $siteData.Cheapest}}<h3>Top 10 mais baratos</h3><div class="table-wrap"><table>
+<thead><tr><th>Posição</th><th>Preço</th><th>Imóvel</th><th>Área</th><th>Quartos</th><th>Banheiros</th><th>Suítes</th><th>Vagas</th></tr></thead>
+<tbody>{{range $siteData.Cheapest}}<tr>
+<td>{{.Rank}}</td><td>{{brl .Price}}</td>
+<td>{{if .ListingURL}}<a href="{{.ListingURL}}">{{else}}<span>{{end}}{{if .Address}}{{.Address}}{{else}}{{if .Neighbourhood}}{{.Neighbourhood}}{{else}}{{if .City}}{{.City}}{{else}}{{.ID}}{{end}}{{end}}{{end}}{{if .ListingURL}}</a>{{else}}</span>{{end}}</td>
+<td>{{if .Area}}{{.Area}}{{else}}-{{end}}</td><td>{{if .Bedrooms}}{{.Bedrooms}}{{else}}-{{end}}</td><td>{{if .Bathrooms}}{{.Bathrooms}}{{else}}-{{end}}</td><td>{{if .Suites}}{{.Suites}}{{else}}-{{end}}</td><td>{{if .ParkingSpaces}}{{.ParkingSpaces}}{{else}}-{{end}}</td>
+</tr>{{end}}</tbody>
+</table></div>{{end}}</section>{{end}}{{end}}
 <section><h2>Parâmetros da busca</h2><dl>
 {{if .Site}}<dt>Site</dt><dd>{{.Site}}</dd>{{end}}
 {{if .Context}}<dt>Contexto</dt><dd>{{.Context}}</dd>{{end}}
